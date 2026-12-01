@@ -13,7 +13,7 @@ Reports say "image request observed at [time] for this message token" —
 never "opened" and never "read", because automatic loads happen and caching
 can hide repeat views.
 
-Design document: `~/workspace/your_files/diy-email-tracking-pixel/DIY_Email_Tracking_Pixel_v5.docx`
+Design document: `~/workspace/your_files/diy-email-tracking-pixel/DIY_Email_Tracking_Pixel_v6.docx`
 (confirmed defaults: `*.workers.dev` address, 90-day retention, primary
 Gmail account tested first, internal tests then a named pilot batch;
 repeat-view default: different-signal repeats only, Section 4.6).

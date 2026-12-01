@@ -1,6 +1,6 @@
 # Section 5 Test Cases (T1–T16) — Checklist
 
-Source: design document Section 5.1 (`DIY_Email_Tracking_Pixel_v5.docx`).
+Source: design document Section 5.1 (`DIY_Email_Tracking_Pixel_v6.docx`).
 All testing uses the owner's own email addresses only — no customer or
 outreach contact is ever a test recipient.
 
