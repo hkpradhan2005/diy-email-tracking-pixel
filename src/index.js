@@ -259,12 +259,28 @@ async function computeSignal(userAgent, country, asn) {
   return (await sha256Hex(`${normalizeUserAgent(userAgent)}|${country || ''}|${asn || ''}`)).slice(0, 16);
 }
 
-// Events stored before the signal column existed have no stored signal;
-// derive one from the stored user-agent + country so they can still be
-// compared (the ASN was not stored, so the derived signal may differ from
-// a fresh one for the same request — see the migration note in schema.sql).
-async function signalFromStoredEvent(e) {
-  return computeSignal(e.user_agent || '', e.country || '', '');
+// Events stored before the v9 signal_relation column existed have no
+// stored relation; reports treat them as 'unknown' (see the migration
+// note in schema.sql). Nothing is deployed yet, so this affects local
+// test databases only.
+function relationOfStoredEvent(e) {
+  return e.signal_relation || 'unknown';
+}
+
+// Annotate one event row returned by a report query with its signal
+// relation and label. The relation was computed and stored when the
+// event was logged (v9, Finding 4); it is read here, never derived by
+// scanning earlier events.
+function annotateStoredEvent(e) {
+  const relation = relationOfStoredEvent(e);
+  return {
+    observed_at: e.observed_at,
+    classification: e.classification,
+    user_agent: e.user_agent,
+    country: e.country,
+    signal_relation: relation,
+    label: labelForRelation(relation),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -391,10 +407,24 @@ async function handlePixel(request, env, token) {
       const country = request.cf ? request.cf.country || null : null;
       const asn = request.cf && request.cf.asn ? String(request.cf.asn) : null;
       const signal = await computeSignal(ua, country, asn);
+      // v9 (Finding 4): the event's signal relation is computed and
+      // stored at insert time, so reports can page events with SQL
+      // LIMIT/OFFSET instead of loading the whole list and deriving
+      // relations in memory. The INSERT ... SELECT form evaluates the
+      // relation against the rows already stored, in the same single
+      // statement, so two concurrent requests for one token cannot
+      // both record themselves as the first request.
       await env.DB.prepare(
-        'INSERT INTO events (token, observed_at, user_agent, country, signal, classification) VALUES (?, ?, ?, ?, ?, ?)',
+        `INSERT INTO events (token, observed_at, user_agent, country, signal, signal_relation, classification)
+         SELECT ?, ?, ?, ?, ?,
+           CASE
+             WHEN (SELECT COUNT(*) FROM events WHERE token = ?) = 0 THEN 'first'
+             WHEN EXISTS (SELECT 1 FROM events WHERE token = ? AND signal = ?) THEN 'same'
+             ELSE 'different'
+           END,
+           ?`,
       )
-        .bind(token, isoNow(), ua.slice(0, 512), country, signal, classifyRequest(ua))
+        .bind(token, isoNow(), ua.slice(0, 512), country, signal, token, token, signal, classifyRequest(ua))
         .run();
     } catch (e) {
       console.error('Failed to log observed request for token; still serving image:', e);
@@ -408,6 +438,57 @@ async function handlePixel(request, env, token) {
 // ---------------------------------------------------------------------------
 // Registration API
 // ---------------------------------------------------------------------------
+// Response for a duplicate registration (same idempotency key).
+// Records that will never be sent again — sent or superseded — are
+// blocked with 409 and return the stored details so the caller can
+// recover the original send (or supersede) instead of overwriting
+// them locally. v9 (Finding 1): superseded was missing from this
+// block and fell through to a 200 with a fresh pixel URL. Other
+// states return the existing token + pixel URL (200, duplicate).
+function duplicateRegistrationResponse(existing, request) {
+  // Fix (Finding 3): an already-sent record must never produce a
+  // second send-ready result. v9 extends the same block to
+  // superseded records, which are equally terminal.
+  if (existing.state === 'sent' || existing.state === 'superseded') {
+    return jsonResponse(
+      {
+        error:
+          existing.state === 'sent'
+            ? 'Message already sent; duplicate registration blocked'
+            : 'Message superseded; duplicate registration blocked',
+        token: existing.token,
+        state: existing.state,
+        gmail_message_id: existing.gmail_message_id,
+        sent_at: existing.sent_at,
+        superseded_at: existing.superseded_at,
+        superseded_reason: existing.superseded_reason,
+        duplicate: true,
+        blocked: true,
+      },
+      409,
+    );
+  }
+  return jsonResponse(
+    {
+      token: existing.token,
+      pixel_url: pixelUrl(request, existing.token),
+      state: existing.state,
+      repeat_setting: repeatSettingResponse({
+        include_same_signal: existing.include_repeat_same_signal === 1,
+        include_different_signal: existing.include_repeat_different_signal === 1,
+        mode: modeName(
+          existing.include_repeat_same_signal === 1,
+          existing.include_repeat_different_signal === 1,
+        ),
+        level: existing.repeat_setting_level || 'global',
+        levels: null,
+      }),
+      duplicate: true,
+    },
+    200,
+  );
+}
+
 async function handleRegister(request, env) {
   const body = await readJson(request);
   if (!body) return errorResponse(400, 'Request body must be valid JSON');
@@ -452,44 +533,7 @@ async function handleRegister(request, env) {
     .bind(idempotencyKey)
     .first();
   if (existing) {
-    // Fix (Finding 3): an already-sent record must never produce a
-    // second send-ready result. Block the duplicate registration,
-    // and preserve the stored Gmail message ID and sent time in the
-    // response so the caller can recover the original send details
-    // instead of overwriting them locally.
-    if (existing.state === 'sent') {
-      return jsonResponse(
-        {
-          error: 'Message already sent; duplicate registration blocked',
-          token: existing.token,
-          state: existing.state,
-          gmail_message_id: existing.gmail_message_id,
-          sent_at: existing.sent_at,
-          duplicate: true,
-          blocked: true,
-        },
-        409,
-      );
-    }
-    return jsonResponse(
-      {
-        token: existing.token,
-        pixel_url: pixelUrl(request, existing.token),
-        state: existing.state,
-        repeat_setting: repeatSettingResponse({
-          include_same_signal: existing.include_repeat_same_signal === 1,
-          include_different_signal: existing.include_repeat_different_signal === 1,
-          mode: modeName(
-            existing.include_repeat_same_signal === 1,
-            existing.include_repeat_different_signal === 1,
-          ),
-          level: existing.repeat_setting_level || 'global',
-          levels: null,
-        }),
-        duplicate: true,
-      },
-      200,
-    );
+    return duplicateRegistrationResponse(existing, request);
   }
 
   if (!env.SIGNING_SECRET) {
@@ -501,28 +545,45 @@ async function handleRegister(request, env) {
   const now = isoNow();
   const expiresAt = new Date(Date.now() + retentionDays(env) * 24 * 60 * 60 * 1000).toISOString();
 
-  await env.DB.prepare(
-    `INSERT INTO messages
+  try {
+    await env.DB.prepare(
+      `INSERT INTO messages
        (id, token, recipient, sending_account, batch, message_ref, idempotency_key, state,
         include_repeat_same_signal, include_repeat_different_signal, repeat_setting_level,
         expires_at, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, 'registered', ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      id,
-      token,
-      recipient,
-      sending_account,
-      batchName,
-      message_ref,
-      idempotencyKey,
-      setting.include_same_signal ? 1 : 0,
-      setting.include_different_signal ? 1 : 0,
-      setting.level,
-      expiresAt,
-      now,
     )
-    .run();
+      .bind(
+        id,
+        token,
+        recipient,
+        sending_account,
+        batchName,
+        message_ref,
+        idempotencyKey,
+        setting.include_same_signal ? 1 : 0,
+        setting.include_different_signal ? 1 : 0,
+        setting.level,
+        expiresAt,
+        now,
+      )
+      .run();
+  } catch (e) {
+    // v9 (Finding 5): a concurrent duplicate registration can pass
+    // the SELECT above and then violate the UNIQUE constraint on
+    // idempotency_key. Return the existing record instead of a 500,
+    // exactly as the duplicate path does. Any other error is a real
+    // failure and is rethrown to the router's 500 handling.
+    if (/UNIQUE constraint failed/i.test(String((e && e.message) || e))) {
+      const raced = await env.DB.prepare(
+        'SELECT * FROM messages WHERE idempotency_key = ?',
+      )
+        .bind(idempotencyKey)
+        .first();
+      if (raced) return duplicateRegistrationResponse(raced, request);
+    }
+    throw e;
+  }
 
   return jsonResponse(
     {
@@ -599,21 +660,64 @@ async function handleMarkState(request, env, token, targetState) {
     if (!body.gmail_message_id || typeof body.gmail_message_id !== 'string') {
       return errorResponse(400, 'gmail_message_id is required when marking a message sent');
     }
-    await env.DB.prepare(
-      "UPDATE messages SET state = 'sent', gmail_message_id = ?, sent_at = ? WHERE token = ?",
+    // v9 (Finding 3): the UPDATE is conditional on the record still
+    // being in a state a send may come from. Two concurrent
+    // confirmations with different Gmail IDs both used to pass the
+    // SELECT above and both UPDATE, last writer winning. Now only
+    // one UPDATE can apply (meta.changes === 1); the loser re-reads
+    // and gets the idempotent-200 (same ID) or 409-conflict (different
+    // ID) answer instead of silently overwriting the first.
+    const res = await env.DB.prepare(
+      "UPDATE messages SET state = 'sent', gmail_message_id = ?, sent_at = ? WHERE token = ? AND state IN ('registered', 'retrying')",
     )
       .bind(body.gmail_message_id, isoNow(), token)
       .run();
+    if ((res.meta ? res.meta.changes : 0) === 0) {
+      const now = await getMessage(env, token);
+      if (now && now.state === 'sent') {
+        if (now.gmail_message_id === body.gmail_message_id) {
+          return jsonResponse({
+            token,
+            state: 'sent',
+            gmail_message_id: now.gmail_message_id,
+            sent_at: now.sent_at,
+            idempotent: true,
+          });
+        }
+        return errorResponse(
+          409,
+          'Message already sent with a different Gmail message ID; conflicting confirmation rejected',
+        );
+      }
+      return errorResponse(
+        409,
+        `Cannot move send record from state "${now ? now.state : 'unknown'}" to "sent"`,
+      );
+    }
+    const updated = await getMessage(env, token);
+    return jsonResponse({ token, state: updated.state, gmail_message_id: updated.gmail_message_id });
   } else if (targetState === 'failed') {
     const next = body.retrying === true ? 'retrying' : 'failed';
     if (!SEND_TRANSITIONS[next].includes(msg.state)) {
       return errorResponse(409, `Cannot move send record from state "${msg.state}" to "${next}"`);
     }
-    await env.DB.prepare(
-      'UPDATE messages SET state = ?, failure_reason = ? WHERE token = ?',
+    // Same conditional-UPDATE pattern as 'sent': only one of two
+    // concurrent mark-failed calls can apply; the loser gets a 409
+    // for the state the record is actually in now.
+    const fromStates =
+      next === 'retrying' ? "('registered', 'failed')" : "('registered', 'retrying', 'failed')";
+    const res = await env.DB.prepare(
+      `UPDATE messages SET state = ?, failure_reason = ? WHERE token = ? AND state IN ${fromStates}`,
     )
       .bind(next, typeof body.reason === 'string' ? body.reason.slice(0, 1000) : null, token)
       .run();
+    if ((res.meta ? res.meta.changes : 0) === 0) {
+      const now = await getMessage(env, token);
+      return errorResponse(
+        409,
+        `Cannot move send record from state "${now ? now.state : 'unknown'}" to "${next}"`,
+      );
+    }
     return jsonResponse({ token, state: next });
   }
 
@@ -621,12 +725,20 @@ async function handleMarkState(request, env, token, targetState) {
     // Audit M5: supersede is a terminal state for records that will
     // never be sent (rollback). Allowed only from registered, failed
     // or retrying; sent and superseded are terminal and were already
-    // rejected above by the SEND_TRANSITIONS check (409).
-    await env.DB.prepare(
-      "UPDATE messages SET state = 'superseded', superseded_at = ?, superseded_reason = ? WHERE token = ?",
+    // rejected above by the SEND_TRANSITIONS check (409). Conditional
+    // UPDATE as above (v9, Finding 3).
+    const res = await env.DB.prepare(
+      "UPDATE messages SET state = 'superseded', superseded_at = ?, superseded_reason = ? WHERE token = ? AND state IN ('registered', 'failed', 'retrying')",
     )
       .bind(isoNow(), typeof body.reason === 'string' ? body.reason.slice(0, 1000) : null, token)
       .run();
+    if ((res.meta ? res.meta.changes : 0) === 0) {
+      const now = await getMessage(env, token);
+      return errorResponse(
+        409,
+        `Cannot move send record from state "${now ? now.state : 'unknown'}" to "superseded"`,
+      );
+    }
     const updated = await getMessage(env, token);
     return jsonResponse({
       token,
@@ -659,45 +771,13 @@ function labelForRelation(relation) {
   }
 }
 
-// Annotate each observed request with its signal relation to earlier
-// requests for the same token: 'first' for the first request, 'same' if
-// its signal matches any earlier request, 'different' if it differs from
-// all of them, 'unknown' if no signal can be derived for it. The first
-// request establishes the baseline signal.
-async function annotateEvents(events) {
-  const seenSignals = new Set();
-  const annotated = [];
-  for (const e of events) {
-    let signal = e.signal || null;
-    if (!signal) signal = await signalFromStoredEvent(e);
-    let relation;
-    if (annotated.length === 0) relation = 'first';
-    else if (!signal) relation = 'unknown';
-    else if (seenSignals.has(signal)) relation = 'same';
-    else relation = 'different';
-    if (signal) seenSignals.add(signal);
-    annotated.push({
-      observed_at: e.observed_at,
-      classification: e.classification,
-      user_agent: e.user_agent,
-      country: e.country,
-      signal_relation: relation,
-      label: labelForRelation(relation),
-    });
-  }
-  return annotated;
-}
+// (v9, Finding 4: the old annotateEvents derived each relation by
+// scanning the full event list in memory. Relations are now stored at
+// insert time and read with annotateStoredEvent above.)
 
-// Whether one annotated repeat counts as a receipt under a setting.
-// The first request always counts. A repeat counts only if its signal
-// relation is included by the setting; an 'unknown' relation counts only
-// when both choices are included (mode 'all').
-function isReceiptEvent(e, setting) {
-  if (e.signal_relation === 'first') return true;
-  if (e.signal_relation === 'same') return setting.include_same_signal;
-  if (e.signal_relation === 'different') return setting.include_different_signal;
-  return setting.include_same_signal && setting.include_different_signal;
-}
+// (v9, Finding 4: the old isReceiptEvent classified annotated events
+// in JavaScript. The receipt/additional split is now done by the SQL
+// CASE in receiptCaseSql, so this helper is gone.)
 
 const REPORT_NOTE =
   'Observed image requests only. An observed request is not proof that a person opened or read the email; ' +
@@ -716,7 +796,12 @@ function parseIntParam(request, name, fallback, max) {
   const raw = new URL(request.url).searchParams.get(name);
   if (raw === null) return fallback;
   const n = parseInt(raw, 10);
-  if (!Number.isFinite(n) || n < 0) return fallback;
+  // v9 (Finding 6): 0 is not a usable page size — it used to be
+  // accepted, and paginationMeta then returned next_offset === offset,
+  // so a client following next_offset looped on the same empty page
+  // forever. 0 now falls back to the default, like any other invalid
+  // value. (offset 0 is unaffected: its fallback is 0 anyway.)
+  if (!Number.isFinite(n) || n <= 0) return fallback;
   return Math.min(n, max);
 }
 function parseEventPagination(request) {
@@ -732,9 +817,6 @@ function parseListPagination(request) {
     offset: parseIntParam(request, 'offset', 0, Number.MAX_SAFE_INTEGER),
   };
 }
-function pageSlice(items, pagination) {
-  return items.slice(pagination.offset, pagination.offset + pagination.limit);
-}
 function paginationMeta(pagination, total) {
   const returned = Math.max(0, Math.min(pagination.limit, total - pagination.offset));
   const hasMore = pagination.offset + returned < total;
@@ -749,16 +831,18 @@ function paginationMeta(pagination, total) {
   };
 }
 
-// Build a report object from a message and its COMPLETE annotated
-// event list. Totals (observed_request_count, receipt_count) are
-// always calculated across all events, never across only the page
+// Build a report object from a message, its paged event lists and
+// its complete totals. Totals (observed_request_count, receipt_count)
+// are always calculated across all events, never across only the page
 // returned. The detail arrays (events, receipt_events,
 // additional_observed_requests) are the requested event page, and
 // events_pagination discloses the page size, total and whether the
-// detail list was truncated (Finding 5). Previously the detail query
-// silently stopped at 500 rows while the headline totals covered
-// every event, so filtered counts could not be reconciled.
-function buildReport(msg, annotatedAll, override, eventPagination) {
+// detail list was truncated (Finding 5). v9 (Finding 4): the pages
+// and totals now come from SQL (LIMIT/OFFSET + COUNT/GROUP BY) via
+// eventBundlesForTokens — no full event list is ever loaded, so a
+// token with thousands of observed requests no longer loads them all
+// into memory to slice afterwards.
+function buildReport(msg, pages, totals, override, eventPagination) {
   let setting;
   if (override) {
     setting = {
@@ -779,16 +863,17 @@ function buildReport(msg, annotatedAll, override, eventPagination) {
       levels: null,
     };
   }
-  const receiptAll = annotatedAll.filter((e) => isReceiptEvent(e, setting));
-  const additionalAll = annotatedAll.filter((e) => !isReceiptEvent(e, setting));
-  const pagedEvents = pageSlice(annotatedAll, eventPagination);
-  // Receipt / additional pages are slices of their own full lists
-  // using the same limit/offset, so each list is independently
-  // pageable and its total is disclosed alongside it.
-  const pagedReceipt = pageSlice(receiptAll, eventPagination);
-  const pagedAdditional = pageSlice(additionalAll, eventPagination);
-  const firstObserved = annotatedAll.length ? annotatedAll[0].observed_at : null;
-  const lastObserved = annotatedAll.length ? annotatedAll[annotatedAll.length - 1].observed_at : null;
+  // Receipt count from the per-relation totals (same rule as the SQL
+  // CASE in receiptCaseSql): 'first' always counts; 'same' /
+  // 'different' count when their choice is included; 'unknown' counts
+  // only when both choices are included (mode 'all').
+  const receiptCount =
+    totals.counts.first +
+    (setting.include_same_signal ? totals.counts.same : 0) +
+    (setting.include_different_signal ? totals.counts.different : 0) +
+    (setting.include_same_signal && setting.include_different_signal ? totals.counts.unknown : 0);
+  const additionalCount = totals.total - receiptCount;
+  const epMeta = paginationMeta(eventPagination, totals.total);
   return {
     token: msg.token,
     recipient: msg.recipient,
@@ -802,46 +887,195 @@ function buildReport(msg, annotatedAll, override, eventPagination) {
     superseded_reason: msg.superseded_reason,
     expires_at: msg.expires_at,
     repeat_setting: repeatSettingResponse(setting),
-    observed_request_count: annotatedAll.length,
-    receipt_count: receiptAll.length,
-    additional_observed_request_count: additionalAll.length,
-    first_observed_at: firstObserved,
-    last_observed_at: lastObserved,
-    events_total: annotatedAll.length,
-    events_pagination: paginationMeta(eventPagination, annotatedAll.length),
-    events_truncated: paginationMeta(eventPagination, annotatedAll.length).truncated,
-    receipt_events: pagedReceipt,
-    receipt_events_total: receiptAll.length,
-    additional_observed_requests: pagedAdditional,
-    additional_observed_requests_total: additionalAll.length,
-    events: pagedEvents,
+    observed_request_count: totals.total,
+    receipt_count: receiptCount,
+    additional_observed_request_count: additionalCount,
+    first_observed_at: totals.firstAt,
+    last_observed_at: totals.lastAt,
+    events_total: totals.total,
+    events_pagination: epMeta,
+    events_truncated: epMeta.truncated,
+    receipt_events: pages.receiptEvents,
+    receipt_events_total: receiptCount,
+    additional_observed_requests: pages.additional,
+    additional_observed_requests_total: additionalCount,
+    events: pages.events,
     note: REPORT_NOTE,
   };
+}
+
+// SQL CASE for "does this event count as a receipt under the report's
+// setting?" (v9, Finding 4). The four bound parameters are the
+// report-time override choices (null = use the message's stored flags,
+// 0/1 = override, uniform for the whole report). 'first' always
+// counts; 'same' / 'different' count when their choice is included;
+// 'unknown' — and rows with no stored relation (pre-v9 events) —
+// count only when both choices are included (mode 'all').
+function receiptCaseSql() {
+  return `CASE
+    WHEN e.signal_relation = 'first' THEN 1
+    WHEN e.signal_relation = 'same' AND COALESCE(?, m.include_repeat_same_signal) = 1 THEN 1
+    WHEN e.signal_relation = 'different' AND COALESCE(?, m.include_repeat_different_signal) = 1 THEN 1
+    WHEN (e.signal_relation = 'unknown' OR e.signal_relation IS NULL)
+      AND COALESCE(?, m.include_repeat_same_signal) = 1
+      AND COALESCE(?, m.include_repeat_different_signal) = 1 THEN 1
+    ELSE 0 END`;
+}
+
+// One query that returns the three event-detail pages for one or more
+// tokens (v9, Finding 4): the events page, the receipts page and the
+// additional page, each with its own LIMIT/OFFSET window. Window
+// functions bound the rows SQLite returns — no full event list is
+// ever loaded. Each returned row carries rn_all / rn_group /
+// is_receipt so splitEventPages can divide it into the three lists.
+// tokenFilterSql is 'e.token = ?' (token report) or an IN-subquery
+// over the messages page (batch / recipient reports); filterBinds are
+// its parameters, in order. Bind order for the whole query: the four
+// override parameters, then filterBinds, then the six window bounds
+// (offset+1, offset+limit, repeated for each list).
+function eventPagesQuery(tokenFilterSql) {
+  return `SELECT token, id, observed_at, user_agent, country, signal, signal_relation, classification, is_receipt, rn_all, rn_group
+  FROM (
+    SELECT i.*,
+      ROW_NUMBER() OVER (PARTITION BY i.token ORDER BY i.observed_at ASC, i.id ASC) AS rn_all,
+      ROW_NUMBER() OVER (PARTITION BY i.token, i.is_receipt ORDER BY i.observed_at ASC, i.id ASC) AS rn_group
+    FROM (
+      SELECT e.token, e.id, e.observed_at, e.user_agent, e.country, e.signal, e.signal_relation, e.classification,
+        ${receiptCaseSql()} AS is_receipt
+      FROM events e
+      JOIN messages m ON m.token = e.token
+      WHERE ${tokenFilterSql}
+    ) i
+  )
+  WHERE (rn_all BETWEEN ? AND ?)
+     OR (is_receipt = 1 AND rn_group BETWEEN ? AND ?)
+     OR (is_receipt = 0 AND rn_group BETWEEN ? AND ?)
+  ORDER BY token ASC, observed_at ASC, id ASC`;
+}
+
+// Split the rows from eventPagesQuery into the three detail lists.
+// A row can qualify for more than one list (it is one event, shown in
+// the events page and in exactly one of receipts/additional), so the
+// split is by the row-number windows, not by filtering the rows.
+function splitEventPages(rows, eventPagination) {
+  const lo = eventPagination.offset + 1;
+  const hi = eventPagination.offset + eventPagination.limit;
+  const events = [];
+  const receiptEvents = [];
+  const additional = [];
+  for (const r of rows) {
+    const ev = annotateStoredEvent(r);
+    if (r.rn_all >= lo && r.rn_all <= hi) events.push(ev);
+    if (r.is_receipt === 1 && r.rn_group >= lo && r.rn_group <= hi) receiptEvents.push(ev);
+    if (r.is_receipt === 0 && r.rn_group >= lo && r.rn_group <= hi) additional.push(ev);
+  }
+  return { events, receiptEvents, additional };
+}
+
+// Summarise GROUP BY rows (token, signal_relation, n, first_at,
+// last_at) into complete totals. Rows with no stored relation count
+// as 'unknown'.
+function summarizeRelationCounts(groupRows) {
+  const counts = { first: 0, same: 0, different: 0, unknown: 0 };
+  let total = 0;
+  let firstAt = null;
+  let lastAt = null;
+  for (const r of groupRows) {
+    const key = r.signal_relation || 'unknown';
+    if (key in counts) counts[key] += r.n;
+    else counts.unknown += r.n;
+    total += r.n;
+    if (r.first_at && (firstAt === null || r.first_at < firstAt)) firstAt = r.first_at;
+    if (r.last_at && (lastAt === null || r.last_at > lastAt)) lastAt = r.last_at;
+  }
+  return { counts, total, firstAt, lastAt };
+}
+
+function emptyTotals() {
+  return { counts: { first: 0, same: 0, different: 0, unknown: 0 }, total: 0, firstAt: null, lastAt: null };
+}
+
+function emptyBundle() {
+  return {
+    pages: { events: [], receiptEvents: [], additional: [] },
+    totals: emptyTotals(),
+  };
+}
+
+// Fetch the paged event lists + complete totals for the tokens matched
+// by tokenFilterSql, in two queries regardless of how many tokens
+// there are (v9, Finding 4): one GROUP BY for the per-token totals,
+// one window query for the three detail pages. Returns a Map from
+// token to { pages, totals }; tokens with no events are absent and
+// the caller substitutes emptyBundle().
+async function eventBundlesForTokens(env, tokenFilterSql, filterBinds, override, eventPagination) {
+  const ep = eventPagination || { limit: 500, offset: 0 };
+  const ovSame = override ? (override.include_same_signal ? 1 : 0) : null;
+  const ovDiff = override ? (override.include_different_signal ? 1 : 0) : null;
+  const totalRows = await env.DB.prepare(
+    `SELECT e.token, e.signal_relation, COUNT(*) AS n, MIN(e.observed_at) AS first_at, MAX(e.observed_at) AS last_at
+       FROM events e WHERE ${tokenFilterSql} GROUP BY e.token, e.signal_relation`,
+  )
+    .bind(...filterBinds)
+    .all();
+  const pageRows = await env.DB.prepare(eventPagesQuery(tokenFilterSql))
+    .bind(
+      ovSame,
+      ovDiff,
+      ovSame,
+      ovDiff,
+      ...filterBinds,
+      ep.offset + 1,
+      ep.offset + ep.limit,
+      ep.offset + 1,
+      ep.offset + ep.limit,
+      ep.offset + 1,
+      ep.offset + ep.limit,
+    )
+    .all();
+  const bundles = new Map();
+  for (const r of totalRows.results || []) {
+    if (!bundles.has(r.token)) bundles.set(r.token, { groups: [], rows: [] });
+    bundles.get(r.token).groups.push(r);
+  }
+  for (const r of pageRows.results || []) {
+    if (!bundles.has(r.token)) bundles.set(r.token, { groups: [], rows: [] });
+    bundles.get(r.token).rows.push(r);
+  }
+  const out = new Map();
+  for (const [token, b] of bundles) {
+    out.set(token, {
+      pages: splitEventPages(b.rows, ep),
+      totals: summarizeRelationCounts(b.groups),
+    });
+  }
+  return out;
 }
 
 // override: null, or { include_same_signal, include_different_signal } from
 // a report-time override (?include_same=&include_different=). An override
 // changes only what this report shows — never the stored events.
-// preFetchedEvents: when supplied (batch / recipient reports), the
-// complete event rows for this token, so no per-token query is made.
-async function reportForToken(env, msg, override, eventPagination, preFetchedEvents) {
+// preFetched: when supplied (batch / recipient reports), the token's
+// { pages, totals } bundle from eventBundlesForTokens, so no per-token
+// query is made.
+async function reportForToken(env, msg, override, eventPagination, preFetched) {
   const ep = eventPagination || { limit: 500, offset: 0 };
-  let rows;
-  if (preFetchedEvents) {
-    rows = preFetchedEvents;
+  let bundle;
+  if (preFetched) {
+    bundle = preFetched;
   } else {
-    // No silent LIMIT: fetch the complete event list for this token
-    // so totals are complete (Finding 5). Pagination is applied in
-    // buildReport and disclosed in events_pagination.
-    const events = await env.DB.prepare(
-      'SELECT observed_at, user_agent, country, signal, classification FROM events WHERE token = ? ORDER BY observed_at ASC, id ASC',
-    )
-      .bind(msg.token)
-      .all();
-    rows = events.results || [];
+    const bundles = await eventBundlesForTokens(env, 'e.token = ?', [msg.token], override, ep);
+    bundle = bundles.get(msg.token) || emptyBundle();
   }
-  const annotated = await annotateEvents(rows);
-  return buildReport(msg, annotated, override, ep);
+  return buildReport(msg, bundle.pages, bundle.totals, override, ep);
+}
+
+// The messages page of a batch / recipient report, as an IN-subquery
+// for the events queries. v9 (Finding 7): ordered by created_at then
+// id, so two messages created in the same millisecond still page in
+// a stable order.
+function tokenPageSubquery(column) {
+  return `SELECT token FROM messages WHERE ${column} = ? ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?`;
 }
 
 // Parse a report-time override from the query string. Both choices must
@@ -887,11 +1121,11 @@ async function handleReportBatch(env, request, batch) {
   if (error) return errorResponse(400, error);
   // Fix (Finding 2): combine queries and paginate. The previous form
   // ran two queries per message (51 queries for a 25-message batch,
-  // over the free-plan 50-query limit). This form always runs three
+  // over the free-plan 50-query limit). This form always runs four
   // queries regardless of batch size: a count, one page of messages,
-  // and one combined events query for that page (via a subquery, so
-  // no per-token parameter list is built). Callers page through the
-  // batch with ?limit=&offset= (default limit 25).
+  // one GROUP BY for the per-token totals, and one window query for
+  // the three event-detail pages (v9, Finding 4). Callers page
+  // through the batch with ?limit=&offset= (default limit 25).
   const pagination = parseListPagination(request);
   const eventPagination = parseEventPagination(request);
   const countRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM messages WHERE batch = ?')
@@ -899,27 +1133,23 @@ async function handleReportBatch(env, request, batch) {
     .first();
   const totalTokens = countRow ? countRow.n : 0;
   const rows = await env.DB.prepare(
-    'SELECT * FROM messages WHERE batch = ? ORDER BY created_at ASC LIMIT ? OFFSET ?',
+    'SELECT * FROM messages WHERE batch = ? ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?',
   )
     .bind(batch, pagination.limit, pagination.offset)
     .all();
   const messages = rows.results || [];
-  const eventRows = await env.DB.prepare(
-    `SELECT e.token, e.observed_at, e.user_agent, e.country, e.signal, e.classification
-       FROM events e
-      WHERE e.token IN (SELECT token FROM messages WHERE batch = ? ORDER BY created_at ASC LIMIT ? OFFSET ?)
-      ORDER BY e.observed_at ASC, e.id ASC`,
-  )
-    .bind(batch, pagination.limit, pagination.offset)
-    .all();
-  const eventsByToken = new Map();
-  for (const e of eventRows.results || []) {
-    if (!eventsByToken.has(e.token)) eventsByToken.set(e.token, []);
-    eventsByToken.get(e.token).push(e);
-  }
+  const bundles = await eventBundlesForTokens(
+    env,
+    `e.token IN (${tokenPageSubquery('batch')})`,
+    [batch, pagination.limit, pagination.offset],
+    override,
+    eventPagination,
+  );
   const reports = [];
   for (const msg of messages) {
-    reports.push(await reportForToken(env, msg, override, eventPagination, eventsByToken.get(msg.token) || []));
+    reports.push(
+      await reportForToken(env, msg, override, eventPagination, bundles.get(msg.token) || emptyBundle()),
+    );
   }
   // Totals describe the returned page; batch_total_tokens gives the
   // complete batch size so a page is never mistaken for the whole.
@@ -955,27 +1185,23 @@ async function handleReportRecipient(env, request) {
     .first();
   const totalTokens = countRow ? countRow.n : 0;
   const rows = await env.DB.prepare(
-    'SELECT * FROM messages WHERE recipient = ? ORDER BY created_at ASC LIMIT ? OFFSET ?',
+    'SELECT * FROM messages WHERE recipient = ? ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?',
   )
     .bind(address, pagination.limit, pagination.offset)
     .all();
   const messages = rows.results || [];
-  const eventRows = await env.DB.prepare(
-    `SELECT e.token, e.observed_at, e.user_agent, e.country, e.signal, e.classification
-       FROM events e
-      WHERE e.token IN (SELECT token FROM messages WHERE recipient = ? ORDER BY created_at ASC LIMIT ? OFFSET ?)
-      ORDER BY e.observed_at ASC, e.id ASC`,
-  )
-    .bind(address, pagination.limit, pagination.offset)
-    .all();
-  const eventsByToken = new Map();
-  for (const e of eventRows.results || []) {
-    if (!eventsByToken.has(e.token)) eventsByToken.set(e.token, []);
-    eventsByToken.get(e.token).push(e);
-  }
+  const bundles = await eventBundlesForTokens(
+    env,
+    `e.token IN (${tokenPageSubquery('recipient')})`,
+    [address, pagination.limit, pagination.offset],
+    override,
+    eventPagination,
+  );
   const reports = [];
   for (const msg of messages) {
-    reports.push(await reportForToken(env, msg, override, eventPagination, eventsByToken.get(msg.token) || []));
+    reports.push(
+      await reportForToken(env, msg, override, eventPagination, bundles.get(msg.token) || emptyBundle()),
+    );
   }
   return jsonResponse({
     recipient: address,

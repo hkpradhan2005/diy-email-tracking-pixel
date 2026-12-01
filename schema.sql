@@ -65,6 +65,14 @@ CREATE TABLE IF NOT EXISTS events (
   user_agent     TEXT,                            -- user-agent string, if sent
   country        TEXT,                            -- Cloudflare country code, if known
   signal         TEXT,                            -- request-signal hash (16 hex chars)
+  signal_relation TEXT CHECK (signal_relation IN ('first', 'same', 'different', 'unknown')),
+                                                 -- relation of this request to earlier
+                                                 -- requests for the same token, stored
+                                                 -- at insert time (v9): 'first' for the
+                                                 -- first request, 'same' / 'different'
+                                                 -- for later ones. Rows created before
+                                                 -- v9 have NULL here and are reported
+                                                 -- as 'unknown'.
   classification TEXT NOT NULL CHECK (classification IN ('automatic', 'unknown'))
 );
 
@@ -161,4 +169,23 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('default_include_repeat_diff
 --
 --   ALTER TABLE messages ADD COLUMN superseded_at TEXT;
 --   ALTER TABLE messages ADD COLUMN superseded_reason TEXT;
+-- ---------------------------------------------------------------------------
+
+-- ---------------------------------------------------------------------------
+-- v9 signal_relation column (review findings, 1 Dec 2026). A D1 database
+-- created from the v8 schema needs this statement once; databases created
+-- from this file already have the column.
+--
+--   ALTER TABLE events ADD COLUMN signal_relation TEXT
+--     CHECK (signal_relation IN ('first', 'same', 'different', 'unknown'));
+--
+-- The Worker now stores each event's signal relation at insert time
+-- (INSERT ... SELECT with a CASE over the rows already stored for the
+-- token), so reports can page events with SQL LIMIT/OFFSET and count
+-- totals with COUNT/GROUP BY instead of loading the whole event list
+-- and deriving relations in memory. Rows created before v9 have NULL
+-- here; reports treat them as 'unknown', which counts as an included
+-- observed request only in mode 'all'. No production data is affected
+-- (nothing is deployed yet); local test databases can be recreated
+-- from this file.
 -- ---------------------------------------------------------------------------

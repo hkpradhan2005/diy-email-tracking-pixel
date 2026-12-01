@@ -23,15 +23,16 @@ repeat-view default: different-signal repeats only, Section 4.6).
 ```
 email-tracking-pixel/
 ├── src/index.js            Cloudflare Worker (pixel + API + expiry job)
-├── schema.sql              D1 schema (messages, events, settings)
+├── schema.sql              D1 schema (messages, events, settings, batch_settings)
 ├── wrangler.toml           Worker config, D1 binding, daily cron trigger
 ├── package.json            wrangler as a local dev dependency
 ├── scripts/
 │   ├── track_send.py       Muse-side helper: register / build HTML / mark sent|failed / report
 │   ├── node-router-test.mjs  Regression test: rejected handlers return 500 JSON (Finding 6)
+│   ├── node-atomicity-test.mjs  Node tests: atomic mark-sent + concurrent duplicate registration (v9, T21)
 │   └── smoke-test.sh       End-to-end checks against a running Worker (local or deployed)
 ├── sent/                   Local send records (JSON) written by track_send.py
-└── TESTS.md                Section 5 test cases (T1–T20) as a checklist
+└── TESTS.md                Section 5 test cases (T1–T21) as a checklist
 ```
 
 ## Prerequisites
@@ -110,7 +111,7 @@ the daily expiry job locally. The smoke suite's check 20 uses it for
 the 105-token expiry run; without the flag that check is skipped, not
 failed.
 
-The full suite has 77 checks (numbered 0–23) and prints `ALL PASS`
+The full suite has 95 checks (numbered 0–25) and prints `ALL PASS`
 when every check passes; run it twice in a row after any change, as a
 single passing run can hide order-dependent state.
 
@@ -324,6 +325,85 @@ helper command could set it. v8 adds both:
   registration never produced one). An existing local record is left
   unchanged by a failed update. Tests can point the helper at a
   throwaway records file with `TRACKER_RECORDS_FILE`.
+  > v9 change (T21): the above now applies to **register only**. A
+  > mark-sent / mark-failed / supersede confirmation that cannot reach
+  > the tracker preserves the known outcome instead — see "Pending
+  > confirmation" in the v9 section below. Register-unreachable is
+  > unchanged.
+
+## v9 review fixes — findings 1–7 (T21)
+
+Owner review of the v8 code found seven genuine issues; all seven are
+fixed in the code and covered by `scripts/smoke-test.sh` checks 24–25
+and `TESTS.md` T21.
+
+1. **Superseded re-registration blocked (API + helper).**
+   `POST /api/messages` returns 409 (with `token`, `state`,
+   `superseded_at`, `superseded_reason`) for a superseded record,
+   exactly as it already did for `sent`. The duplicate-response logic
+   is shared by the normal duplicate path and the UNIQUE-catch path
+   below. `track_send.py register` refuses to write tracked HTML for a
+   superseded duplicate (exit 1, local record unchanged).
+2. **Pending confirmation (helper only).** When a mark-sent /
+   mark-failed / supersede call cannot reach the tracker, the helper
+   no longer writes `untracked` over the outcome. The Gmail send
+   outcome is preserved locally with a confirmation-pending marker:
+   - a successful send becomes local state `sent_pending` with the
+     Gmail message ID, `confirmation_pending: true` and
+     `pending_action: "sent"`;
+   - a failed attempt keeps the record's confirmed state and stores
+     the failure reason, `pending_state` (`failed` / `retrying`) and
+     the pending markers;
+   - a supersede keeps the confirmed state and stores the reason and
+     the pending markers.
+   A record already `sent`, `superseded` or `sent_pending` is left
+   unchanged, and a re-registration never clobbers a pending send.
+   Re-running the same command once the tracker is reachable confirms
+   the outcome and clears the markers. The Worker has no pending
+   state — this is a local `records.json` representation only. With no
+   local record, a send creates a `sent_pending` record (a failed
+   attempt creates `failed`, a supersede creates `superseded`).
+3. **Atomic send-state updates (Worker).** `handleMarkState` now
+   updates with a single conditional `UPDATE ... WHERE token = ? AND
+   state IN (...)` per target state (sent: registered/retrying;
+   failed: registered/retrying/failed; retrying: registered/failed;
+   superseded: registered/failed/retrying) and checks `meta.changes`.
+   If 0 rows were affected, the record is re-read and the caller gets
+   the idempotent 200 (same Gmail ID) or the 409 conflict (different
+   ID), exactly as sequential repeats do. Two concurrent mark-sent
+   calls can no longer both succeed with the last writer winning.
+   Covered by `scripts/node-atomicity-test.mjs`, which simulates the
+   interleaving with a stub D1.
+4. **SQL pagination for events (Worker).** Each event's signal
+   relation (`first` / `same` / `different`) is now computed and
+   stored at insert time in a new `events.signal_relation` column
+   (the pixel handler inserts with `INSERT ... SELECT ... CASE`, so
+   the relation is evaluated against the rows already stored, in one
+   statement). Reports page events with SQL `LIMIT`/`OFFSET` via
+   window functions and compute totals with separate `COUNT(*)` /
+   `GROUP BY signal_relation` queries — token reports in 2 queries,
+   batch/recipient reports in 4 — so totals stay complete and the
+   truncation disclosure still works, without ever loading the full
+   event list. Rows created before v9 have NULL there and are reported
+   as `unknown` (counted only in mode `all`); `schema.sql` carries the
+   migration note (`ALTER TABLE events ADD COLUMN signal_relation ...`).
+   The old in-memory derivation (`annotateEvents`, `pageSlice`,
+   `isReceiptEvent`) is removed.
+5. **Concurrent duplicate registrations (Worker).** The messages
+   INSERT in `handleRegister` is wrapped in try/catch. On a UNIQUE
+   constraint error on `idempotency_key` the handler re-selects by
+   that key and returns the existing record (200, or 409 if already
+   sent/superseded) instead of a 500.
+6. **Page size zero rejected (Worker).** `parseIntParam` now treats 0
+   as invalid and falls back to the default, for both `limit` and
+   `event_limit` (defaults 25 / 500). A zero used to be accepted and
+   produced `next_offset === offset` — an infinite loop for a client
+   following it.
+7. **Stable pagination order (Worker).** All four message-selection
+   queries (batch page, batch events subquery, recipient page,
+   recipient events subquery) now order by `created_at ASC, id ASC`.
+   Event queries already ordered by `observed_at ASC, id ASC` and are
+   unchanged.
 
 ## Kill switch
 

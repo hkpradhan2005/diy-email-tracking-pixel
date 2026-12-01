@@ -1,6 +1,6 @@
-# Section 5 Test Cases (T1–T20) — Checklist
+# Section 5 Test Cases (T1–T21) — Checklist
 
-Source: design document Section 5.1 (`DIY_Email_Tracking_Pixel_v7.docx`).
+Source: design document Section 5.1 (`DIY_Email_Tracking_Pixel_v9.docx`).
 All testing uses the owner's own email addresses only — no customer or
 outreach contact is ever a test recipient.
 
@@ -14,7 +14,7 @@ outreach contact is ever a test recipient.
 
 ## Acceptance rules (Section 5.2)
 
-- T1, T4, T7, T10, T12, T13, T14, T15, T17, T18, T19, T20 must pass exactly as described. Any
+- T1, T4, T7, T10, T12, T13, T14, T15, T17, T18, T19, T20, T21 must pass exactly as described. Any
   failure stops the pilot until it is fixed and retested.
 - T2, T3, T5, T6, T8, T11 and T16 are characterisation tests: they pass by
   documenting what actually happens (caching, automatic requests, forwarded
@@ -23,7 +23,7 @@ outreach contact is ever a test recipient.
   that is really the design working as documented (e.g. a repeat view
   recording nothing, or an unopened email recording an automatic request) is
   a pass, plus a required note in the reporting guidance.
-- T17, T18, T19 and T20 are code-level review fixes (v7/v8); they are in
+- T17, T18, T19, T20 and T21 are code-level review fixes (v7/v8/v9); they are in
   the must-pass list above.
 
 ## Checklist
@@ -68,3 +68,19 @@ outreach contact is ever a test recipient.
 | # | Test | When | Expected result | Status |
 |---|------|------|-----------------|--------|
 | T20 | Supersede path + untracked recording (audit M5): supersede a registered record; supersede a sent record; supersede an already-superseded record; supersede from failed and from retrying; helper `supersede` updates the local record; helper records untracked when the tracker is unreachable | Before deployment (code-level) | Supersede from registered → 200 with state superseded and a superseded_at timestamp; supersede from sent → 409; supersede from superseded → 409; supersede from failed and from retrying → 200; helper `supersede` sets the local record to superseded with superseded_at and preserves the Gmail message ID and sent time; helper register against an unreachable tracker exits 1 and writes a local record with state untracked (recipient, subject, batch, message_ref, synthetic untracked- token); helper mark-sent against an unreachable tracker exits 1 and leaves an existing local record unchanged, or writes an untracked record when none exists. Covered by `scripts/smoke-test.sh` check 23 (13 checks) | ☑ Local pass 1 Dec 2026 |
+
+> v9 note (T21): the last clause of T20 changed. A mark-sent / mark-failed /
+> supersede confirmation that cannot reach the tracker no longer writes
+> `untracked` over the outcome. With no local record it now writes a
+> pending-confirmation record (sent_pending for a send, failed for a failed
+> attempt, superseded for a supersede) with the Gmail ID / reason preserved;
+> with an existing record it keeps the confirmed state and adds the pending
+> markers. Check 23's no-record assertion was updated to expect
+> `sent_pending`. The register-unreachable case is unchanged (still
+> `untracked`).
+
+## v9 review fixes (T21)
+
+| # | Test | When | Expected result | Status |
+|---|------|------|-----------------|--------|
+| T21 | Review fixes (Section 4.9, findings 1–7, 1 Dec 2026): block re-registration of superseded messages; preserve Gmail send details when tracker confirmation fails; atomic send-state updates; SQL pagination for events with complete totals; concurrent duplicate registrations; reject page sizes of zero; stable pagination order | Before deployment (code-level) | (1) Re-registering a superseded message returns 409 with token/state/superseded details, and the helper refuses to write tracked HTML for it. (2) Helper mark-sent / mark-failed / supersede against an unreachable tracker exits 1 and preserves the outcome locally — a send becomes local state `sent_pending` with the Gmail message ID, `confirmation_pending: true` and `pending_action: "sent"`; a failed attempt keeps the confirmed state and stores the failure reason, `pending_state` and the pending markers; a supersede keeps the confirmed state and stores the reason and the pending markers. A record already `sent`, `superseded` or `sent_pending` is left unchanged. Re-running the same command once the tracker is reachable confirms the outcome and clears the pending markers. The Worker has no pending state — this is a local `records.json` representation only. (3) Two concurrent mark-sent calls with different Gmail IDs: exactly one applies; the loser gets 409 and the first Gmail ID is preserved; with the same Gmail ID the loser gets the idempotent 200. Sequential behaviour is unchanged (mark-sent from registered/retrying → 200; repeat with the same ID → idempotent 200; conflicting ID → 409; supersede of a sent record → 409). (4) Event detail pages are served by SQL LIMIT/OFFSET (token, batch and recipient reports) with totals from separate COUNT/GROUP BY queries: a 5-event token paged at limit 2 returns relations first/same, different/same, same in order, with observed_request_count and receipt_count 5 on every page. Each event's `signal_relation` is stored at insert time in a new `events.signal_relation` column (schema.sql carries the migration note for existing databases; pre-v9 rows have NULL and are reported as `unknown`). (5) A duplicate registration whose INSERT violates the UNIQUE key on `idempotency_key` returns the existing record (200, or 409 if already sent/superseded) instead of 500. (6) `limit=0` / `event_limit=0` fall back to the defaults (25 messages / 500 events); `offset=0` is unaffected. (7) All four message-selection queries order by `created_at ASC, id ASC`; batch paging over 5 messages with identical `created_at` returns the same complete order on two runs. Covered by `scripts/smoke-test.sh` check 24 (17 checks) and check 25 (`scripts/node-atomicity-test.mjs`, 16 assertions) | ☐ |

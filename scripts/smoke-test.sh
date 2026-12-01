@@ -129,11 +129,21 @@ sleep 1
 RESUMED=$(api GET "/api/reports/token/$TOKEN" | python3 -c "import sys,json;print(json.load(sys.stdin)['observed_request_count'])")
 [ "$RESUMED" -gt "$AFTER" ] && pass "logging resumes after kill switch off" || fail "logging resumes after kill switch off"
 
-# 10. Batch + recipient reports work.
-api GET "/api/reports/batch/smoke-test" | grep -q "$TOKEN" \
-  && pass "batch report lists the token" || fail "batch report lists the token"
-api GET "/api/reports/recipient?address=recipient@example.com&limit=100" | grep -q "$TOKEN" \
-  && pass "recipient report lists the token" || fail "recipient report lists the token"
+# 10. Batch + recipient reports work. Both lists accumulate one token
+# per suite run, so the newest token eventually falls past the first
+# page; page through (up to 400 tokens) instead of assuming it is on
+# page 1. The check is about the report listing the token, not about
+# the default page.
+V10_FOUND=0
+for V10_OFF in 0 100 200 300; do
+  if api GET "/api/reports/batch/smoke-test?limit=100&offset=$V10_OFF" | grep -q "$TOKEN"; then V10_FOUND=1; break; fi
+done
+[ "$V10_FOUND" = "1" ] && pass "batch report lists the token" || fail "batch report lists the token"
+V10_FOUND=0
+for V10_OFF in 0 100 200 300; do
+  if api GET "/api/reports/recipient?address=recipient@example.com&limit=100&offset=$V10_OFF" | grep -q "$TOKEN"; then V10_FOUND=1; break; fi
+done
+[ "$V10_FOUND" = "1" ] && pass "recipient report lists the token" || fail "recipient report lists the token"
 
 # 11. Global default is the confirmed default: different-signal repeats
 #     only (same-signal excluded, different-signal included).
@@ -563,7 +573,9 @@ sys.exit(0 if ok else 1)" \
   && pass "helper mark-sent with unreachable tracker exits 1 and leaves the local record unchanged" \
   || fail "helper mark-sent with unreachable tracker exits 1 and leaves the local record unchanged"
 # Helper mark-sent against an unreachable tracker with no local record:
-# exit 1, untracked record written for the token.
+# exit 1, a sent_pending record written for the token (v9, Finding 2:
+# the Gmail ID is preserved with a confirmation-pending marker — never
+# 'untracked', which would lose the send outcome).
 NOREC_FILE=/tmp/smoke-records-23-norec.json
 rm -f "$NOREC_FILE"
 NOREC_CODE=0
@@ -573,12 +585,275 @@ TRACKER_BASE_URL="http://127.0.0.1:9" TRACKER_API_SECRET="$SECRET" TRACKER_RECOR
 import json, sys
 rs = json.load(open('/tmp/smoke-records-23-norec.json'))
 r = rs[0] if rs else {}
-ok = (len(rs) == 1 and r.get('state') == 'untracked'
+ok = (len(rs) == 1 and r.get('state') == 'sent_pending'
       and r.get('token') == 'smoke-norec-token-abc123'
-      and r.get('gmail_message_id') == 'smoke-gmail-norec')
+      and r.get('gmail_message_id') == 'smoke-gmail-norec'
+      and r.get('confirmation_pending') is True
+      and r.get('pending_action') == 'sent')
 sys.exit(0 if ok else 1)" \
-  && pass "helper mark-sent with unreachable tracker and no local record exits 1 and records untracked" \
-  || fail "helper mark-sent with unreachable tracker and no local record exits 1 and records untracked"
+  && pass "helper mark-sent with unreachable tracker and no local record exits 1 and records sent_pending with the Gmail ID" \
+  || fail "helper mark-sent with unreachable tracker and no local record exits 1 and records sent_pending with the Gmail ID"
+
+# 24. v9 review fixes (T21, findings 1, 2, 4, 6, 7).
+# Finding 5's live race (a concurrent duplicate INSERT violating the
+# UNIQUE key) cannot be forced over HTTP; it is covered by the stub-D1
+# simulation in check 25 instead.
+# Finding 1: re-registering a superseded message is blocked (409) by
+# the API, and the helper refuses to write tracked HTML for it.
+V9_SUP_REF="smoke-v9-supersede-$(date +%s)"
+V9_SUP_JSON=$(api POST /api/messages "{\"sending_account\":\"sender@example.com\",\"recipient\":\"recipient@example.com\",\"batch\":\"smoke-test\",\"message_ref\":\"$V9_SUP_REF\"}")
+V9_SUP_TOKEN=$(printf '%s' "$V9_SUP_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin).get('token',''))")
+api POST "/api/messages/$V9_SUP_TOKEN/superseded" '{"reason":"v9 smoke supersede"}' >/dev/null
+[ "$(code)" = "200" ] && pass "v9 setup: supersede for re-registration test" || fail "v9 setup: supersede for re-registration test (got $(code))"
+V9_SUP_DUP=$(api POST /api/messages "{\"sending_account\":\"sender@example.com\",\"recipient\":\"recipient@example.com\",\"batch\":\"smoke-test\",\"message_ref\":\"$V9_SUP_REF\"}")
+[ "$(code)" = "409" ] && printf '%s' "$V9_SUP_DUP" | grep -q '"state":"superseded"' && printf '%s' "$V9_SUP_DUP" | grep -q 'v9 smoke supersede' \
+  && pass "re-registering a superseded message is blocked (409) with superseded details" \
+  || fail "re-registering a superseded message is blocked (409) with superseded details (got $(code))"
+printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-24.html
+rm -f /tmp/smoke-tracked-24-sup.html
+V9_SUP_HELP_CODE=0
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE=/tmp/smoke-records-24.json \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "$V9_SUP_REF" \
+  --subject "Smoke v9 superseded" --html-body-file /tmp/smoke-body-24.html \
+  --out-html /tmp/smoke-tracked-24-sup.html >/tmp/smoke-reg-24-sup-out.txt 2>&1 || V9_SUP_HELP_CODE=$?
+[ "$V9_SUP_HELP_CODE" != "0" ] && [ ! -f /tmp/smoke-tracked-24-sup.html ] \
+  && pass "helper register of a superseded message exits 1 and writes no tracked HTML" \
+  || fail "helper register of a superseded message exits 1 and writes no tracked HTML"
+# Finding 2: mark-sent / mark-failed / supersede against an unreachable
+# tracker preserve the outcome locally with a confirmation-pending
+# marker; re-running the same command against the real tracker confirms
+# it and clears the marker. Throwaway records files throughout.
+V9_PEND_FILE=/tmp/smoke-records-24-pending.json
+rm -f "$V9_PEND_FILE"
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V9_PEND_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "smoke-v9-pending-sent-$(date +%s)" \
+  --subject "Smoke v9 pending sent" --html-body-file /tmp/smoke-body-24.html \
+  --out-html /tmp/smoke-tracked-24-pending.html >/dev/null 2>&1
+V9_PEND_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/smoke-records-24-pending.json'))[0]['token'])")
+V9_MARK_CODE=0
+TRACKER_BASE_URL="http://127.0.0.1:9" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V9_PEND_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" mark-sent --token "$V9_PEND_TOKEN" --gmail-message-id smoke-v9-gmail-1 >/tmp/smoke-mark-24-out.txt 2>&1 || V9_MARK_CODE=$?
+[ "$V9_MARK_CODE" != "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-24-pending.json'))[0]
+ok = (r['state'] == 'sent_pending'
+      and r.get('gmail_message_id') == 'smoke-v9-gmail-1'
+      and r.get('confirmation_pending') is True
+      and r.get('pending_action') == 'sent')
+sys.exit(0 if ok else 1)" && grep -q "confirmation pending" /tmp/smoke-mark-24-out.txt \
+  && pass "helper mark-sent unreachable records sent_pending with Gmail ID + pending marker" \
+  || fail "helper mark-sent unreachable records sent_pending with Gmail ID + pending marker"
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V9_PEND_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" mark-sent --token "$V9_PEND_TOKEN" --gmail-message-id smoke-v9-gmail-1 >/dev/null 2>&1
+[ "$?" = "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-24-pending.json'))[0]
+ok = (r['state'] == 'sent' and r.get('gmail_message_id') == 'smoke-v9-gmail-1'
+      and 'confirmation_pending' not in r and 'pending_action' not in r)
+sys.exit(0 if ok else 1)" \
+  && pass "re-running mark-sent confirms the pending send and clears the marker" \
+  || fail "re-running mark-sent confirms the pending send and clears the marker"
+# mark-failed unreachable: state stays registered, failure + pending_state kept.
+V9_FAIL_FILE=/tmp/smoke-records-24-fail.json
+rm -f "$V9_FAIL_FILE"
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V9_FAIL_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "smoke-v9-pending-fail-$(date +%s)" \
+  --subject "Smoke v9 pending fail" --html-body-file /tmp/smoke-body-24.html \
+  --out-html /tmp/smoke-tracked-24-fail.html >/dev/null 2>&1
+V9_FAIL_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/smoke-records-24-fail.json'))[0]['token'])")
+V9_FAIL_CODE=0
+TRACKER_BASE_URL="http://127.0.0.1:9" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V9_FAIL_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" mark-failed --token "$V9_FAIL_TOKEN" --reason "smoke failure" >/tmp/smoke-fail-24-out.txt 2>&1 || V9_FAIL_CODE=$?
+[ "$V9_FAIL_CODE" != "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-24-fail.json'))[0]
+ok = (r['state'] == 'registered'
+      and r.get('failure_reason') == 'smoke failure'
+      and r.get('pending_state') == 'failed'
+      and r.get('confirmation_pending') is True
+      and r.get('pending_action') == 'failed')
+sys.exit(0 if ok else 1)" \
+  && pass "helper mark-failed unreachable keeps registered state and preserves the failure + pending marker" \
+  || fail "helper mark-failed unreachable keeps registered state and preserves the failure + pending marker"
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V9_FAIL_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" mark-failed --token "$V9_FAIL_TOKEN" --reason "smoke failure" >/dev/null 2>&1
+[ "$?" = "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-24-fail.json'))[0]
+ok = (r['state'] == 'failed' and r.get('failure_reason') == 'smoke failure'
+      and 'confirmation_pending' not in r and 'pending_state' not in r)
+sys.exit(0 if ok else 1)" \
+  && pass "re-running mark-failed confirms the pending failure and clears the marker" \
+  || fail "re-running mark-failed confirms the pending failure and clears the marker"
+# supersede unreachable: state stays registered, reason + marker kept.
+V9_SUPP_FILE=/tmp/smoke-records-24-supp.json
+rm -f "$V9_SUPP_FILE"
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V9_SUPP_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "smoke-v9-pending-sup-$(date +%s)" \
+  --subject "Smoke v9 pending supersede" --html-body-file /tmp/smoke-body-24.html \
+  --out-html /tmp/smoke-tracked-24-supp.html >/dev/null 2>&1
+V9_SUPP_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/smoke-records-24-supp.json'))[0]['token'])")
+V9_SUPP_CODE=0
+TRACKER_BASE_URL="http://127.0.0.1:9" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V9_SUPP_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" supersede --token "$V9_SUPP_TOKEN" --reason "smoke pending supersede" >/tmp/smoke-supp-24-out.txt 2>&1 || V9_SUPP_CODE=$?
+[ "$V9_SUPP_CODE" != "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-24-supp.json'))[0]
+ok = (r['state'] == 'registered'
+      and r.get('superseded_reason') == 'smoke pending supersede'
+      and r.get('confirmation_pending') is True
+      and r.get('pending_action') == 'superseded')
+sys.exit(0 if ok else 1)" \
+  && pass "helper supersede unreachable keeps registered state and preserves the reason + pending marker" \
+  || fail "helper supersede unreachable keeps registered state and preserves the reason + pending marker"
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V9_SUPP_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" supersede --token "$V9_SUPP_TOKEN" --reason "smoke pending supersede" >/dev/null 2>&1
+[ "$?" = "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-24-supp.json'))[0]
+ok = (r['state'] == 'superseded' and r.get('superseded_reason') == 'smoke pending supersede'
+      and 'confirmation_pending' not in r)
+sys.exit(0 if ok else 1)" \
+  && pass "re-running supersede confirms the pending supersede and clears the marker" \
+  || fail "re-running supersede confirms the pending supersede and clears the marker"
+# Finding 4: SQL pagination of events with complete totals. One token
+# in 'all' mode, 5 pixel requests: desktop, desktop, mobile, desktop,
+# mobile -> relations first, same, different, same, same (a repeat
+# counts as 'same' when its signal matches ANY earlier request, so the
+# second mobile repeat is 'same', not 'different'); all 5 are receipts
+# in 'all' mode. Pages must return the right relations in order and the
+# totals must stay complete (5) on every page.
+V9_PAGE_JSON=$(api POST /api/messages "{\"sending_account\":\"sender@example.com\",\"recipient\":\"v9paging@example.com\",\"batch\":\"smoke-test-v9\",\"message_ref\":\"smoke-v9-paging-$(date +%s)\",\"include_repeat_same_signal\":true,\"include_repeat_different_signal\":true}")
+V9_PAGE_TOKEN=$(printf '%s' "$V9_PAGE_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin).get('token',''))")
+V9_PAGE_PIXEL=$(printf '%s' "$V9_PAGE_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin).get('pixel_url',''))")
+curl -sf -o /dev/null "$V9_PAGE_PIXEL" -A "$UA_DESKTOP" || true; sleep 1
+curl -sf -o /dev/null "$V9_PAGE_PIXEL" -A "$UA_DESKTOP" || true; sleep 1
+curl -sf -o /dev/null "$V9_PAGE_PIXEL" -A "$UA_MOBILE" || true; sleep 1
+curl -sf -o /dev/null "$V9_PAGE_PIXEL" -A "$UA_DESKTOP" || true; sleep 1
+curl -sf -o /dev/null "$V9_PAGE_PIXEL" -A "$UA_MOBILE" || true; sleep 1
+api GET "/api/reports/token/$V9_PAGE_TOKEN?event_limit=2&event_offset=0" | python3 -c "
+import sys, json
+r = json.load(sys.stdin)
+ok = (r['observed_request_count'] == 5 and r['receipt_count'] == 5
+      and len(r['events']) == 2 and len(r['receipt_events']) == 2
+      and len(r['additional_observed_requests']) == 0
+      and [e['signal_relation'] for e in r['events']] == ['first', 'same']
+      and r['events_truncated'] is True and r['events_pagination']['total'] == 5)
+sys.exit(0 if ok else 1)" \
+  && pass "SQL event paging page 1: 2 events (first, same), totals complete (5)" \
+  || fail "SQL event paging page 1: 2 events (first, same), totals complete (5)"
+api GET "/api/reports/token/$V9_PAGE_TOKEN?event_limit=2&event_offset=2" | python3 -c "
+import sys, json
+r = json.load(sys.stdin)
+ok = (r['observed_request_count'] == 5 and r['receipt_count'] == 5
+      and len(r['events']) == 2
+      and [e['signal_relation'] for e in r['events']] == ['different', 'same']
+      and r['events_truncated'] is True and r['events_pagination']['total'] == 5)
+sys.exit(0 if ok else 1)" \
+  && pass "SQL event paging page 2: 2 events (different, same), totals complete (5)" \
+  || fail "SQL event paging page 2: 2 events (different, same), totals complete (5)"
+api GET "/api/reports/token/$V9_PAGE_TOKEN?event_limit=2&event_offset=4" | python3 -c "
+import sys, json
+r = json.load(sys.stdin)
+# Last page: 1 event (the second mobile repeat, relation 'same').
+# events_truncated stays true — paginationMeta marks any page past the
+# first as a partial view of the full list; has_more/next_offset say
+# there is nothing after it.
+ok = (r['observed_request_count'] == 5 and r['receipt_count'] == 5
+      and len(r['events']) == 1
+      and [e['signal_relation'] for e in r['events']] == ['same']
+      and r['events_truncated'] is True and r['events_pagination']['total'] == 5
+      and r['events_pagination']['has_more'] is False
+      and r['events_pagination']['next_offset'] is None)
+sys.exit(0 if ok else 1)" \
+  && pass "SQL event paging page 3: 1 event (same), totals complete (5), no further page" \
+  || fail "SQL event paging page 3: 1 event (same), totals complete (5), no further page"
+# Same SQL paging through the batch and recipient report paths.
+api GET "/api/reports/batch/smoke-test-v9?event_limit=2" | python3 -c "
+import sys, json
+r = json.load(sys.stdin)
+mine = [t for t in r['tokens'] if t['token'] == '$V9_PAGE_TOKEN']
+ok = (len(mine) == 1 and mine[0]['observed_request_count'] == 5
+      and len(mine[0]['events']) == 2 and mine[0]['events_pagination']['total'] == 5)
+sys.exit(0 if ok else 1)" \
+  && pass "batch report pages events with SQL and keeps complete totals" \
+  || fail "batch report pages events with SQL and keeps complete totals"
+api GET "/api/reports/recipient?address=v9paging@example.com&event_limit=2" | python3 -c "
+import sys, json
+r = json.load(sys.stdin)
+mine = [t for t in r['tokens'] if t['token'] == '$V9_PAGE_TOKEN']
+ok = (len(mine) == 1 and mine[0]['observed_request_count'] == 5
+      and len(mine[0]['events']) == 2 and mine[0]['events_pagination']['total'] == 5)
+sys.exit(0 if ok else 1)" \
+  && pass "recipient report pages events with SQL and keeps complete totals" \
+  || fail "recipient report pages events with SQL and keeps complete totals"
+# Finding 6: a page size of zero falls back to the default instead of
+# accepting an empty page that loops (limit=0 -> 500 events / 25 messages).
+api GET "/api/reports/token/$V9_PAGE_TOKEN?event_limit=0" | python3 -c "
+import sys, json
+r = json.load(sys.stdin)
+ok = (r['events_pagination']['limit'] == 500 and len(r['events']) == 5
+      and r['events_truncated'] is False)
+sys.exit(0 if ok else 1)" \
+  && pass "event_limit=0 falls back to the default page size (500)" \
+  || fail "event_limit=0 falls back to the default page size (500)"
+api GET "/api/reports/batch/smoke-test-v9?limit=0" | python3 -c "
+import sys, json
+r = json.load(sys.stdin)
+ok = (r['pagination']['limit'] == 25 and len(r['tokens']) >= 1)
+sys.exit(0 if ok else 1)" \
+  && pass "batch limit=0 falls back to the default page size (25)" \
+  || fail "batch limit=0 falls back to the default page size (25)"
+# Finding 7: message pagination is stable when several messages share
+# the same created_at. Local-only: seed 5 messages in one batch with
+# identical created_at, then page the batch report twice and compare.
+if [[ "$BASE" == *localhost* || "$BASE" == *127.0.0.1* ]] && [ -x "$PROJECT_DIR/node_modules/.bin/wrangler" ]; then
+  python3 - <<'PYEOF' > /tmp/smoke-v9-order-seed.sql
+created = '2026-12-01T00:00:00.000Z'
+print("DELETE FROM messages WHERE token LIKE 'smoke-v9-ord-%';")
+for i in range(5):
+    print("INSERT INTO messages (id, token, recipient, sending_account, batch, message_ref, idempotency_key, state, include_repeat_same_signal, include_repeat_different_signal, repeat_setting_level, expires_at, created_at) "
+          "VALUES ('smoke-v9-ord-msg-%d', 'smoke-v9-ord-token-%d.sig', 'recipient@example.com', 'sender@example.com', 'smoke-v9-order', 'smoke-v9-ord-%d', 'smoke-v9-ord-key-%d', 'registered', 0, 1, 'global', '2027-03-01T00:00:00.000Z', '%s');" % (i, i, i, i, created))
+PYEOF
+  (cd "$PROJECT_DIR" && ./node_modules/.bin/wrangler d1 execute email-tracking-pixel --local --file=/tmp/smoke-v9-order-seed.sql >/dev/null 2>&1)
+  v9_order_pages() {
+    (api GET "/api/reports/batch/smoke-v9-order?limit=2&offset=0" | python3 -c "import sys,json;print(','.join(t['token'] for t in json.load(sys.stdin)['tokens']))") && \
+    (api GET "/api/reports/batch/smoke-v9-order?limit=2&offset=2" | python3 -c "import sys,json;print(','.join(t['token'] for t in json.load(sys.stdin)['tokens']))") && \
+    (api GET "/api/reports/batch/smoke-v9-order?limit=2&offset=4" | python3 -c "import sys,json;print(','.join(t['token'] for t in json.load(sys.stdin)['tokens']))")
+  }
+  V9_ORDER_1=$(v9_order_pages | tr '\n' ';')
+  V9_ORDER_2=$(v9_order_pages | tr '\n' ';')
+  V9_ORDER_WANT="smoke-v9-ord-token-0.sig,smoke-v9-ord-token-1.sig;smoke-v9-ord-token-2.sig,smoke-v9-ord-token-3.sig;smoke-v9-ord-token-4.sig;"
+  [ "$V9_ORDER_1" = "$V9_ORDER_WANT" ] && [ "$V9_ORDER_2" = "$V9_ORDER_WANT" ] \
+    && pass "batch paging with identical created_at is stable and complete across two runs" \
+    || fail "batch paging with identical created_at is stable and complete across two runs (got '$V9_ORDER_1' then '$V9_ORDER_2')"
+else
+  say "SKIP: identical-timestamp paging check — local D1 / wrangler only"
+fi
+
+# 25. Atomic send-state updates + concurrent duplicate registrations
+# (T21, findings 3 and 5). Node-level test with a stub D1 that applies
+# the conditional UPDATE predicate and simulates the race interleavings
+# (a concurrent mark-sent landing between SELECT and UPDATE; a UNIQUE
+# violation on INSERT). Runs in plain Node — no server or network.
+if [ -f "$PROJECT_DIR/scripts/node-atomicity-test.mjs" ]; then
+  if node "$PROJECT_DIR/scripts/node-atomicity-test.mjs" >/tmp/smoke-atomicity-test.txt 2>&1; then
+    pass "atomic mark-sent + concurrent duplicate registration (node-atomicity-test.mjs)"
+  else
+    fail "atomic mark-sent + concurrent duplicate registration (node-atomicity-test.mjs)"
+    cat /tmp/smoke-atomicity-test.txt
+  fi
+else
+  fail "node-atomicity-test.mjs is missing"
+fi
 
 say "== Done: $([ "$FAIL" = 0 ] && echo ALL PASS || echo FAILURES PRESENT) =="
 exit "$FAIL"

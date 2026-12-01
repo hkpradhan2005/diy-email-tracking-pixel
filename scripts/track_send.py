@@ -137,11 +137,125 @@ def record_untracked(token, context=None):
     return entry
 
 
+def record_confirmation_pending(token, outcome):
+    """Record locally that a Gmail send outcome could not be confirmed
+    with the tracker (review Finding 2, v9). The outcome — the Gmail
+    message ID for a send, the failure reason, the supersede reason —
+    is preserved on the local record together with a
+    confirmation_pending marker, so it is never lost when the tracker
+    is unreachable. This is a LOCAL records.json matter only: the
+    Worker has no pending state.
+
+    - Existing record in a non-terminal state: outcome fields are
+      stored. A successful send moves the record to the local-only
+      state 'sent_pending'; failed / supersede attempts keep the
+      record's state and only add the pending marker (plus
+      pending_state for a failed attempt that was retrying).
+    - Existing record already 'sent' or 'superseded' (terminal,
+      confirmed): left unchanged — a failed confirmation cannot
+      overwrite a confirmed outcome.
+    - Existing record already 'sent_pending': left unchanged — the
+      first unconfirmed send details are kept.
+    - No record: a new record is created (sent_pending for a send,
+      failed for a failed attempt, superseded for a supersede).
+    Returns the record, or None when an existing record was kept.
+    """
+    records = load_records()
+    existing = find_record(records, token) if token else None
+    action = outcome.get("action")
+    if existing is not None:
+        state = existing.get("state")
+        if state in ("sent", "superseded", "sent_pending"):
+            return None
+        if action == "sent":
+            existing["state"] = "sent_pending"
+            existing["gmail_message_id"] = outcome.get("gmail_message_id")
+        elif action == "failed":
+            existing["failure_reason"] = outcome.get("failure_reason")
+            existing["pending_state"] = "retrying" if outcome.get("retrying") else "failed"
+        elif action == "superseded":
+            existing["superseded_reason"] = outcome.get("superseded_reason")
+        existing["confirmation_pending"] = True
+        existing["pending_action"] = action
+        save_records(records)
+        return existing
+    entry = {
+        "token": token,
+        "recipient": outcome.get("recipient"),
+        "subject": outcome.get("subject"),
+        "sending_account": outcome.get("sending_account"),
+        "batch": outcome.get("batch"),
+        "message_ref": outcome.get("message_ref"),
+        "state": "untracked",
+        "gmail_message_id": None,
+        "sent_at": None,
+        "confirmation_pending": True,
+        "pending_action": action,
+    }
+    if action == "sent":
+        entry["state"] = "sent_pending"
+        entry["gmail_message_id"] = outcome.get("gmail_message_id")
+    elif action == "failed":
+        entry["state"] = "failed"
+        entry["failure_reason"] = outcome.get("failure_reason")
+        entry["pending_state"] = "retrying" if outcome.get("retrying") else "failed"
+    elif action == "superseded":
+        entry["state"] = "superseded"
+        entry["superseded_reason"] = outcome.get("superseded_reason")
+    records.append(entry)
+    save_records(records)
+    return entry
+
+
+def clear_pending_confirmation(rec):
+    """Clear a record's confirmation-pending markers after the tracker
+    has confirmed the outcome (v9, Finding 2)."""
+    rec.pop("confirmation_pending", None)
+    rec.pop("pending_action", None)
+    rec.pop("pending_state", None)
+
+
+def pending_confirmation(resp, token, outcome):
+    """Shared handling for a mark call the tracker could not be reached
+    for (review Finding 2, v9): print the error, preserve the outcome
+    locally with a confirmation-pending marker — never 'untracked'
+    over an existing record — and return exit code 1 so callers still
+    notice the failure. Re-run the same command once the tracker is
+    reachable; a successful confirmation clears the pending marker."""
+    print("ERROR: " + resp["error"], file=sys.stderr)
+    kept = record_confirmation_pending(token, outcome)
+    if kept is None:
+        existing = find_record(load_records(), token)
+        print(
+            "Tracker unreachable; local record left unchanged (state %s). "
+            "No tracker state was changed." % (existing.get("state") if existing else "none"),
+            file=sys.stderr,
+        )
+    else:
+        action = outcome.get("action")
+        if action == "sent":
+            detail = "Gmail message ID %s preserved" % outcome.get("gmail_message_id")
+        elif action == "failed":
+            detail = "failure reason preserved"
+        else:
+            detail = "supersede reason preserved"
+        print(
+            "Recorded locally in %s as %s with confirmation pending "
+            "(%s). Re-run the same command once the tracker is reachable."
+            % (RECORDS_FILE, kept["state"], detail),
+            file=sys.stderr,
+        )
+    return 1
+
+
 def unreachable_tracker(resp, token, context=None):
-    """Shared handling for a register/mark call the tracker could not be
+    """Shared handling for a REGISTER call the tracker could not be
     reached for: print the error, record the message locally as
     untracked (unless a local record already exists, which is kept),
-    and return exit code 1 so callers still notice the failure."""
+    and return exit code 1 so callers still notice the failure.
+    Mark calls (mark-sent / mark-failed / supersede) do NOT use this
+    any more — they use pending_confirmation (Finding 2, v9), because
+    a send outcome must never be relabelled untracked."""
     print("ERROR: " + resp["error"], file=sys.stderr)
     if record_untracked(token, context) is None:
         existing = find_record(load_records(), token)
@@ -208,6 +322,22 @@ def cmd_register(args):
             "batch": args.batch,
             "message_ref": args.message_ref,
         })
+    if status == 409 and resp.get("blocked"):
+        # v9 (Finding 1): the Worker blocks re-registration of sent
+        # and superseded messages. No tracked HTML is written and the
+        # local record is left unchanged.
+        if resp.get("state") == "sent":
+            print("ERROR: this message is already sent (Gmail message ID %s, sent at %s); "
+                  "duplicate registration blocked — no tracked HTML was written and the "
+                  "local record was left unchanged." % (resp.get("gmail_message_id"), resp.get("sent_at")),
+                  file=sys.stderr)
+        else:
+            print("ERROR: this message is superseded (superseded at %s%s); "
+                  "duplicate registration blocked — no tracked HTML was written and the "
+                  "local record was left unchanged." % (resp.get("superseded_at"),
+                  "; reason: %s" % resp.get("superseded_reason") if resp.get("superseded_reason") else ""),
+                  file=sys.stderr)
+        return 1
     if status not in (200, 201):
         print("ERROR: registration failed (%s): %s" % (status, resp), file=sys.stderr)
         return 1
@@ -216,12 +346,21 @@ def cmd_register(args):
     # an already-sent message, even if an older Worker returned 200
     # for it. The current Worker returns 409 for this case (handled
     # above), but this guard keeps the helper safe on its own and
-    # preserves the original Gmail ID / sent time locally.
-    if resp.get("duplicate") and resp.get("state") == "sent":
-        print("ERROR: this message is already sent (Gmail message ID %s, sent at %s); "
-              "duplicate registration blocked — no tracked HTML was written and the "
-              "local record was left unchanged." % (resp.get("gmail_message_id"), resp.get("sent_at")),
-              file=sys.stderr)
+    # preserves the original Gmail ID / sent time locally. v9
+    # (Finding 1): superseded is blocked the same way — a superseded
+    # message will never be sent, so no tracked HTML for it either.
+    if resp.get("duplicate") and resp.get("state") in ("sent", "superseded"):
+        if resp.get("state") == "sent":
+            print("ERROR: this message is already sent (Gmail message ID %s, sent at %s); "
+                  "duplicate registration blocked — no tracked HTML was written and the "
+                  "local record was left unchanged." % (resp.get("gmail_message_id"), resp.get("sent_at")),
+                  file=sys.stderr)
+        else:
+            print("ERROR: this message is superseded (superseded at %s%s); "
+                  "duplicate registration blocked — no tracked HTML was written and the "
+                  "local record was left unchanged." % (resp.get("superseded_at"),
+                  "; reason: %s" % resp.get("superseded_reason") if resp.get("superseded_reason") else ""),
+                  file=sys.stderr)
         return 1
 
     token = resp["token"]
@@ -268,6 +407,20 @@ def cmd_register(args):
             entry["sent_at"] = existing["sent_at"]
         if existing.get("state") == "sent":
             entry["state"] = "sent"
+        # v9 (Finding 2): a re-registration must not clobber an
+        # unconfirmed send. Keep the sent_pending state and the
+        # pending-confirmation markers so the outcome is still
+        # recoverable from the local record.
+        if existing.get("state") == "sent_pending":
+            entry["state"] = "sent_pending"
+            entry["confirmation_pending"] = True
+            entry["pending_action"] = existing.get("pending_action", "sent")
+            if existing.get("failure_reason"):
+                entry["failure_reason"] = existing["failure_reason"]
+            if existing.get("pending_state"):
+                entry["pending_state"] = existing["pending_state"]
+            if existing.get("superseded_reason"):
+                entry["superseded_reason"] = existing["superseded_reason"]
         existing.update(entry)
     save_records(records)
 
@@ -298,13 +451,24 @@ def cmd_mark_sent(args):
         {"gmail_message_id": args.gmail_message_id},
     )
     if status is None:
-        return unreachable_tracker(resp, args.token, {"gmail_message_id": args.gmail_message_id})
+        # Review Finding 2 (v9): the Gmail send has already succeeded,
+        # so the Gmail ID must not be lost. Preserve it locally with a
+        # confirmation-pending marker; never write 'untracked' over the
+        # existing record.
+        return pending_confirmation(
+            resp,
+            args.token,
+            {"action": "sent", "gmail_message_id": args.gmail_message_id},
+        )
     if status != 200:
         print("ERROR: mark-sent failed (%s): %s" % (status, resp), file=sys.stderr)
         return 1
     records = load_records()
     rec = find_record(records, args.token)
     if rec is not None:
+        # Confirmation succeeded: the outcome is now known on the
+        # tracker, so clear any pending-confirmation marker (v9).
+        clear_pending_confirmation(rec)
         rec["state"] = "sent"
         rec["gmail_message_id"] = args.gmail_message_id
         save_records(records)
@@ -326,13 +490,26 @@ def cmd_mark_failed(args):
         {"reason": args.reason, "retrying": args.retrying},
     )
     if status is None:
-        return unreachable_tracker(resp, args.token, {"failure_reason": args.reason})
+        # v9 (Finding 2): the send attempt outcome is known (failure
+        # reason, retrying or not); preserve it locally with a
+        # confirmation-pending marker instead of relabelling the
+        # record untracked.
+        return pending_confirmation(
+            resp,
+            args.token,
+            {
+                "action": "failed",
+                "failure_reason": args.reason,
+                "retrying": args.retrying,
+            },
+        )
     if status != 200:
         print("ERROR: mark-failed failed (%s): %s" % (status, resp), file=sys.stderr)
         return 1
     records = load_records()
     rec = find_record(records, args.token)
     if rec is not None:
+        clear_pending_confirmation(rec)
         rec["state"] = resp.get("state", "failed")
         rec["failure_reason"] = args.reason
         save_records(records)
@@ -357,8 +534,14 @@ def cmd_supersede(args):
         payload,
     )
     if status is None:
-        context = {"superseded_reason": args.reason} if args.reason else None
-        return unreachable_tracker(resp, args.token, context)
+        # v9 (Finding 2): the supersede outcome is known; preserve it
+        # locally with a confirmation-pending marker instead of
+        # relabelling the record untracked.
+        return pending_confirmation(
+            resp,
+            args.token,
+            {"action": "superseded", "superseded_reason": args.reason},
+        )
     if status != 200:
         print("ERROR: supersede failed (%s): %s" % (status, resp), file=sys.stderr)
         return 1
@@ -367,6 +550,7 @@ def cmd_supersede(args):
     if rec is not None:
         # Preserve the Gmail message ID and timestamps: superseding
         # never overwrites them.
+        clear_pending_confirmation(rec)
         rec["state"] = "superseded"
         rec["superseded_at"] = resp.get("superseded_at")
         if args.reason:
