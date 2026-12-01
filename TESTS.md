@@ -1,4 +1,4 @@
-# Section 5 Test Cases (T1–T16) — Checklist
+# Section 5 Test Cases (T1–T20) — Checklist
 
 Source: design document Section 5.1 (`DIY_Email_Tracking_Pixel_v7.docx`).
 All testing uses the owner's own email addresses only — no customer or
@@ -14,7 +14,7 @@ outreach contact is ever a test recipient.
 
 ## Acceptance rules (Section 5.2)
 
-- T1, T4, T7, T10, T12, T13, T14, T15 must pass exactly as described. Any
+- T1, T4, T7, T10, T12, T13, T14, T15, T17, T18, T19, T20 must pass exactly as described. Any
   failure stops the pilot until it is fixed and retested.
 - T2, T3, T5, T6, T8, T11 and T16 are characterisation tests: they pass by
   documenting what actually happens (caching, automatic requests, forwarded
@@ -23,8 +23,8 @@ outreach contact is ever a test recipient.
   that is really the design working as documented (e.g. a repeat view
   recording nothing, or an unopened email recording an automatic request) is
   a pass, plus a required note in the reporting guidance.
-- T17, T18 and T19 are code-level review fixes (v7) and must also pass
-  before deployment.
+- T17, T18, T19 and T20 are code-level review fixes (v7/v8); they are in
+  the must-pass list above.
 
 ## Checklist
 
@@ -62,3 +62,9 @@ outreach contact is ever a test recipient.
 | T17 | Review fixes (Section 4.7): expire >100 tokens together; report a 25-message batch; duplicate registration after send; repeat mark-sent (same / conflicting Gmail ID); paged event report | Before deployment (code-level) | Expiry deletes all expired tokens in one run (verified locally with 105 tokens); batch report uses 3 combined queries and pages with limit/offset; duplicate after send is blocked 409 preserving Gmail ID/sent time with no helper HTML written; repeat mark-sent with same ID succeeds, conflicting ID 409; paged report discloses truncation with complete totals. Covered by `scripts/smoke-test.sh` check 19 (5 checks) and check 20 (automated 105-token expiry run) | ☑ Local pass 1 Dec 2026 |
 | T18 | Router awaits async handlers (Section 4.7, Finding 6): a handler that rejects must be caught by the router and returned as a 500 JSON error, never escape as an unhandled promise rejection | Before deployment (code-level) | With a D1 stub that throws on every call, register / token-report / kill-switch requests each return 500 with `{"error":"Internal error"}`; with a working stub D1 the same register returns 201. Covered by `scripts/node-router-test.mjs`, run as `scripts/smoke-test.sh` check 21 | ☑ Local pass 1 Dec 2026 |
 | T19 | Helper report wording and event pagination flags (Section 4.7, Finding 7): helper output must never overstate tracking as a read receipt, and must expose the API's event pagination | Before deployment (code-level) | `track_send.py report --token <token> --event-limit 1` prints "Included observed image requests", lists events as "included observed request - …", discloses pagination ("Event details are paginated: showing 1 of N … Totals above cover all observed requests"), and contains no "read receipt" wording and no old "receipt -" prefix; `--event-offset 1` shows the next page with the same complete totals. Covered by `scripts/smoke-test.sh` check 22 (6 checks) | ☑ Local pass 1 Dec 2026 |
+
+## v8 alignment fix (T20)
+
+| # | Test | When | Expected result | Status |
+|---|------|------|-----------------|--------|
+| T20 | Supersede path + untracked recording (audit M5): supersede a registered record; supersede a sent record; supersede an already-superseded record; supersede from failed and from retrying; helper `supersede` updates the local record; helper records untracked when the tracker is unreachable | Before deployment (code-level) | Supersede from registered → 200 with state superseded and a superseded_at timestamp; supersede from sent → 409; supersede from superseded → 409; supersede from failed and from retrying → 200; helper `supersede` sets the local record to superseded with superseded_at and preserves the Gmail message ID and sent time; helper register against an unreachable tracker exits 1 and writes a local record with state untracked (recipient, subject, batch, message_ref, synthetic untracked- token); helper mark-sent against an unreachable tracker exits 1 and leaves an existing local record unchanged, or writes an untracked record when none exists. Covered by `scripts/smoke-test.sh` check 23 (13 checks) | ☑ Local pass 1 Dec 2026 |

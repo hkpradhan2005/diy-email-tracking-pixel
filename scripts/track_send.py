@@ -5,6 +5,9 @@ This script NEVER sends email. It only:
   * registers a message with the tracker API (server-side token generation),
   * builds an HTML body with the tracking pixel <img> appended,
   * records the send state + Gmail message ID in a local JSON file,
+  * marks records superseded (rollback) via the tracker API,
+  * records a message locally as untracked when the tracker cannot be
+    reached, so the email is not lost from the sending flow's own notes,
   * queries observed-request reports, and toggles the kill switch.
   * reads/sets the global default repeat-view choices (settings), which
     decide whether repeat requests for a message appear in its report
@@ -46,7 +49,11 @@ import urllib.request
 import urllib.error
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RECORDS_FILE = os.path.join(BASE_DIR, "sent", "records.json")
+# Local records file. Overridable with TRACKER_RECORDS_FILE so tests can
+# use a throwaway file instead of the real sent/records.json.
+RECORDS_FILE = os.environ.get(
+    "TRACKER_RECORDS_FILE", os.path.join(BASE_DIR, "sent", "records.json")
+)
 
 PIXEL_IMG_TEMPLATE = (
     '<img src="{pixel_url}" width="1" height="1" alt="" '
@@ -95,6 +102,64 @@ def find_record(records, token):
     return None
 
 
+def record_untracked(token, context=None):
+    """Record a message locally as untracked because the tracker API was
+    unreachable (audit M5 / T9). The email, if sent, carries no pixel,
+    so there is no tracker state to reconcile later — this local record
+    is the sending flow's own note of it.
+
+    If a local record already exists for the token, nothing is written:
+    its state is the last known tracker state and must not be
+    overwritten by a failed update attempt. Returns the new record, or
+    None when an existing record was kept.
+    """
+    records = load_records()
+    if token and find_record(records, token) is not None:
+        return None
+    entry = {
+        "token": token,
+        "recipient": None,
+        "subject": None,
+        "sending_account": None,
+        "batch": None,
+        "message_ref": None,
+        "state": "untracked",
+        "gmail_message_id": None,
+        "sent_at": None,
+        "untracked_reason": "tracker unreachable",
+    }
+    if context:
+        for key, value in context.items():
+            if value is not None:
+                entry[key] = value
+    records.append(entry)
+    save_records(records)
+    return entry
+
+
+def unreachable_tracker(resp, token, context=None):
+    """Shared handling for a register/mark call the tracker could not be
+    reached for: print the error, record the message locally as
+    untracked (unless a local record already exists, which is kept),
+    and return exit code 1 so callers still notice the failure."""
+    print("ERROR: " + resp["error"], file=sys.stderr)
+    if record_untracked(token, context) is None:
+        existing = find_record(load_records(), token)
+        print(
+            "Tracker unreachable; local record left unchanged (state %s). "
+            "No tracker state was changed." % existing.get("state"),
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "Recorded locally as untracked in %s because the tracker was "
+            "unreachable (the email, if sent, carries no pixel)."
+            % RECORDS_FILE,
+            file=sys.stderr,
+        )
+    return 1
+
+
 REPEAT_MODES = {
     # mode name -> (include same-signal repeats, include different-signal repeats)
     "first-only": (False, False),
@@ -132,8 +197,17 @@ def cmd_register(args):
         payload,
     )
     if status is None:
-        print("ERROR: " + resp["error"], file=sys.stderr)
-        return 1
+        # No tracker token exists yet (registration never reached the
+        # Worker). Record the attempt locally under a synthetic token
+        # so the untracked email stays findable in the local records.
+        synthetic = "untracked-" + os.urandom(8).hex()
+        return unreachable_tracker(resp, synthetic, {
+            "recipient": args.recipient,
+            "subject": args.subject,
+            "sending_account": args.account,
+            "batch": args.batch,
+            "message_ref": args.message_ref,
+        })
     if status not in (200, 201):
         print("ERROR: registration failed (%s): %s" % (status, resp), file=sys.stderr)
         return 1
@@ -224,8 +298,7 @@ def cmd_mark_sent(args):
         {"gmail_message_id": args.gmail_message_id},
     )
     if status is None:
-        print("ERROR: " + resp["error"], file=sys.stderr)
-        return 1
+        return unreachable_tracker(resp, args.token, {"gmail_message_id": args.gmail_message_id})
     if status != 200:
         print("ERROR: mark-sent failed (%s): %s" % (status, resp), file=sys.stderr)
         return 1
@@ -253,8 +326,7 @@ def cmd_mark_failed(args):
         {"reason": args.reason, "retrying": args.retrying},
     )
     if status is None:
-        print("ERROR: " + resp["error"], file=sys.stderr)
-        return 1
+        return unreachable_tracker(resp, args.token, {"failure_reason": args.reason})
     if status != 200:
         print("ERROR: mark-failed failed (%s): %s" % (status, resp), file=sys.stderr)
         return 1
@@ -267,6 +339,46 @@ def cmd_mark_failed(args):
     print("Marked %s: token %s (%s)" % (resp.get("state", "failed"), args.token, args.reason))
     if resp.get("state") == "retrying":
         print("Retry reuses this same record and token — do not register again.")
+    return 0
+
+
+def cmd_supersede(args):
+    """Mark a record superseded (audit M5, rollback): the message will
+    never be sent. Allowed from registered / failed / retrying only;
+    the Worker rejects sent and already-superseded records with 409."""
+    payload = {}
+    if args.reason:
+        payload["reason"] = args.reason
+    status, resp = api_request(
+        args.base_url,
+        args.api_secret,
+        "POST",
+        "/api/messages/%s/superseded" % args.token,
+        payload,
+    )
+    if status is None:
+        context = {"superseded_reason": args.reason} if args.reason else None
+        return unreachable_tracker(resp, args.token, context)
+    if status != 200:
+        print("ERROR: supersede failed (%s): %s" % (status, resp), file=sys.stderr)
+        return 1
+    records = load_records()
+    rec = find_record(records, args.token)
+    if rec is not None:
+        # Preserve the Gmail message ID and timestamps: superseding
+        # never overwrites them.
+        rec["state"] = "superseded"
+        rec["superseded_at"] = resp.get("superseded_at")
+        if args.reason:
+            rec["superseded_reason"] = args.reason
+        save_records(records)
+    print("Marked superseded: token %s (superseded at %s%s)" % (
+        args.token,
+        resp.get("superseded_at"),
+        "; reason: %s" % args.reason if args.reason else "",
+    ))
+    if rec is None:
+        print("No local record for this token — nothing updated locally.")
     return 0
 
 
@@ -513,6 +625,11 @@ def main():
     p.add_argument("--reason", required=True)
     p.add_argument("--retrying", action="store_true", help="A retry of the same message is under way")
     p.set_defaults(func=cmd_mark_failed)
+
+    p = sub.add_parser("supersede", help="Mark a registered/failed/retrying record superseded (rollback).")
+    p.add_argument("--token", required=True)
+    p.add_argument("--reason", default=None, help="Why the record is superseded (stored with the record)")
+    p.set_defaults(func=cmd_supersede)
 
     p = sub.add_parser("report", help="Show observed requests for a token.")
     p.add_argument("--token", required=True)

@@ -31,7 +31,7 @@ email-tracking-pixel/
 │   ├── node-router-test.mjs  Regression test: rejected handlers return 500 JSON (Finding 6)
 │   └── smoke-test.sh       End-to-end checks against a running Worker (local or deployed)
 ├── sent/                   Local send records (JSON) written by track_send.py
-└── TESTS.md                Section 5 test cases (T1–T16) as a checklist
+└── TESTS.md                Section 5 test cases (T1–T20) as a checklist
 ```
 
 ## Prerequisites
@@ -110,6 +110,10 @@ the daily expiry job locally. The smoke suite's check 20 uses it for
 the 105-token expiry run; without the flag that check is skipped, not
 failed.
 
+The full suite has 77 checks (numbered 0–23) and prints `ALL PASS`
+when every check passes; run it twice in a row after any change, as a
+single passing run can hide order-dependent state.
+
 ## Sending flow (Muse-side, Gmail CLI — the helper never sends email)
 
 ```sh
@@ -136,6 +140,11 @@ python3 scripts/track_send.py register \
 python3 scripts/track_send.py mark-sent --token <token> --gmail-message-id <gmail-id>
 # or, if the send failed:
 python3 scripts/track_send.py mark-failed --token <token> --reason "Gmail rate limit"
+# or, to withdraw a record that will never be sent (rollback):
+python3 scripts/track_send.py supersede --token <token> --reason "campaign cancelled"
+#    -> Worker marks it superseded (allowed from registered / failed /
+#       retrying only; sent records are terminal and rejected with 409),
+#       and the local record keeps its Gmail message ID and timestamps.
 
 # 4. Check observed requests for a token:
 python3 scripts/track_send.py report --token <token>
@@ -153,6 +162,15 @@ Local records live in `sent/records.json` (one entry per token: recipient,
 subject, account, batch, state, Gmail message ID, pixel URL). That file is
 the sending flow's own record; the Worker (D1) is the record of observed
 requests.
+
+If the tracker cannot be reached when registering or marking a message,
+the helper still exits non-zero, but first writes a local record with
+state `untracked` (recipient, subject and batch if known; a synthetic
+`untracked-<hex>` token when registration never produced one) so the
+email is not lost from the sending flow's own notes. An existing local
+record is left unchanged by a failed update. Such an email carries no
+pixel. Tests can point the helper at a throwaway records file with the
+`TRACKER_RECORDS_FILE` environment variable.
 
 ## Repeat views (Section 4.6)
 
@@ -282,6 +300,31 @@ both included, 'first-only' -> neither), add `events.signal`, create
 `default_repeat_mode` row, and drop the old `repeat_mode` column.
 Existing rows keep the behaviour they had. No data is deleted.
 
+## v8 alignment fix — supersede path (audit M5)
+
+The design document described a `superseded` state, but no endpoint or
+helper command could set it. v8 adds both:
+
+- **Worker:** `POST /api/messages/:token/superseded` (Bearer auth).
+  Allowed from `registered`, `failed` and `retrying` only; `sent` and
+  `superseded` are terminal and return 409. On success returns 200
+  with `state: "superseded"` and a `superseded_at` timestamp (an
+  optional `reason` in the body is stored as `superseded_reason`, and
+  both fields also appear in token reports). Two new columns in
+  `schema.sql` (`superseded_at`, `superseded_reason`); databases
+  created from the v7 schema need the two ALTER TABLE statements in
+  the schema's migration note.
+- **Helper:** `track_send.py supersede --token <token> [--reason "..."]`
+  calls the endpoint and updates the local record to superseded,
+  preserving the Gmail message ID and sent time.
+- **Untracked recording:** when a register/mark call cannot reach the
+  tracker, the helper exits 1 as before but first writes a local record
+  with state `untracked` (recipient, subject, batch and message
+  reference if known; a synthetic `untracked-<hex>` token when
+  registration never produced one). An existing local record is left
+  unchanged by a failed update. Tests can point the helper at a
+  throwaway records file with `TRACKER_RECORDS_FILE`.
+
 ## Kill switch
 
 ```sh
@@ -313,7 +356,8 @@ request, with no caching). Requests inside that window may still be logged.
 1. `kill-switch --off` (logging stops within 60 seconds; images already
    sent keep loading cleanly).
 2. Stop embedding the pixel in new emails; mark leftover registered /
-   failed / retrying records superseded.
+   failed / retrying records superseded with
+   `python3 scripts/track_send.py supersede --token <token> [--reason "..."]`.
 3. Verify: request a previously sent pixel and confirm nothing new is
    logged; send an untracked test email and confirm it arrives with no
    pixel.

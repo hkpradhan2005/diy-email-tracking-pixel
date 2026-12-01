@@ -14,7 +14,7 @@ BASE="${TRACKER_BASE_URL:-http://localhost:8787}"
 SECRET="${TRACKER_API_SECRET:-}"
 FAIL=0
 # Project root (this script lives in scripts/); used by the local-only
-# checks (20–22) to reach wrangler, the helper and the router test.
+# checks (20–23) to reach wrangler, the helper and the router test.
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 say()  { printf '%s\n' "$*"; }
@@ -443,6 +443,142 @@ HELPER_TOTAL=$(printf '%s' "$HELPER_OUT" | grep "Observed image requests (logged
 printf '%s' "$HELPER_PAGE2" | grep -qF "$HELPER_TOTAL" \
   && pass "helper report --event-offset 1 still shows the complete total" \
   || fail "helper report --event-offset 1 still shows the complete total"
+
+# 23. Supersede path + untracked recording (audit M5, T20).
+# API-level: supersede from registered -> 200 with superseded_at;
+# again -> 409; from sent -> 409; from failed and from retrying -> 200.
+# Helper-level (throwaway records files via TRACKER_RECORDS_FILE, so the
+# real sent/records.json is untouched): helper supersede updates the
+# local record; helper supersede on a sent token fails and preserves
+# the local record; helper register/mark-sent against an unreachable
+# tracker exit 1 and write (or keep) a local untracked record.
+SUP_REG_JSON=$(api POST /api/messages "{\"sending_account\":\"sender@example.com\",\"recipient\":\"recipient@example.com\",\"batch\":\"smoke-test\",\"message_ref\":\"smoke-supersede-reg-$(date +%s)\"}")
+SUP_TOKEN=$(printf '%s' "$SUP_REG_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin).get('token',''))")
+SUP_RESP=$(api POST "/api/messages/$SUP_TOKEN/superseded" '{"reason":"smoke test"}')
+[ "$(code)" = "200" ] && printf '%s' "$SUP_RESP" | grep -q '"state":"superseded"' && printf '%s' "$SUP_RESP" | grep -q '"superseded_at":"20' \
+  && pass "supersede from registered returns 200 with state superseded + superseded_at" \
+  || fail "supersede from registered returns 200 with state superseded + superseded_at (got $(code))"
+api POST "/api/messages/$SUP_TOKEN/superseded" '{}' >/dev/null
+[ "$(code)" = "409" ] && pass "supersede from superseded is rejected (409)" || fail "supersede from superseded is rejected (409) (got $(code))"
+api POST "/api/messages/$TOKEN/superseded" '{}' >/dev/null
+[ "$(code)" = "409" ] && pass "supersede from sent is rejected (409)" || fail "supersede from sent is rejected (409) (got $(code))"
+SUP_FAIL_JSON=$(api POST /api/messages "{\"sending_account\":\"sender@example.com\",\"recipient\":\"recipient@example.com\",\"batch\":\"smoke-test\",\"message_ref\":\"smoke-supersede-fail-$(date +%s)\"}")
+SUP_FAIL_TOKEN=$(printf '%s' "$SUP_FAIL_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin).get('token',''))")
+api POST "/api/messages/$SUP_FAIL_TOKEN/failed" '{"reason":"smoke failure"}' >/dev/null
+[ "$(code)" = "200" ] && pass "setup: failed record for supersede test" || fail "setup: failed record for supersede test (got $(code))"
+SUP_FAIL_RESP=$(api POST "/api/messages/$SUP_FAIL_TOKEN/superseded" '{}')
+[ "$(code)" = "200" ] && printf '%s' "$SUP_FAIL_RESP" | grep -q '"state":"superseded"' \
+  && pass "supersede from failed returns 200" || fail "supersede from failed returns 200 (got $(code))"
+SUP_RETRY_JSON=$(api POST /api/messages "{\"sending_account\":\"sender@example.com\",\"recipient\":\"recipient@example.com\",\"batch\":\"smoke-test\",\"message_ref\":\"smoke-supersede-retry-$(date +%s)\"}")
+SUP_RETRY_TOKEN=$(printf '%s' "$SUP_RETRY_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin).get('token',''))")
+api POST "/api/messages/$SUP_RETRY_TOKEN/failed" '{"reason":"smoke failure","retrying":true}' >/dev/null
+[ "$(code)" = "200" ] && pass "setup: retrying record for supersede test" || fail "setup: retrying record for supersede test (got $(code))"
+SUP_RETRY_RESP=$(api POST "/api/messages/$SUP_RETRY_TOKEN/superseded" '{}')
+[ "$(code)" = "200" ] && printf '%s' "$SUP_RETRY_RESP" | grep -q '"state":"superseded"' \
+  && pass "supersede from retrying returns 200" || fail "supersede from retrying returns 200 (got $(code))"
+# Helper supersede updates the local record (throwaway records file).
+SUP_REC_FILE=/tmp/smoke-records-23.json
+rm -f "$SUP_REC_FILE"
+printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-23.html
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$SUP_REC_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "smoke-supersede-helper-$(date +%s)" \
+  --subject "Smoke supersede" --html-body-file /tmp/smoke-body-23.html \
+  --out-html /tmp/smoke-tracked-23.html >/tmp/smoke-reg-23-out.txt 2>&1
+HELPER_TOKEN=$(python3 -c "import json; print(json.load(open('/tmp/smoke-records-23.json'))[0]['token'])")
+SUP_HELP_CODE=0
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$SUP_REC_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" supersede --token "$HELPER_TOKEN" --reason "smoke test" >/tmp/smoke-supersede-out.txt 2>&1 || SUP_HELP_CODE=$?
+[ "$SUP_HELP_CODE" = "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-23.json'))[0]
+ok = (r['state'] == 'superseded' and r.get('superseded_at')
+      and r.get('superseded_reason') == 'smoke test'
+      and r.get('gmail_message_id') is None)
+sys.exit(0 if ok else 1)" \
+  && pass "helper supersede updates the local record (superseded + timestamp + reason)" \
+  || fail "helper supersede updates the local record (superseded + timestamp + reason)"
+# Helper supersede on a sent token fails (409) and the local record keeps
+# its sent state and Gmail ID.
+SUP_SENT_FILE=/tmp/smoke-records-23-sent.json
+rm -f "$SUP_SENT_FILE"
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$SUP_SENT_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "smoke-supersede-sent-$(date +%s)" \
+  --subject "Smoke supersede sent" --html-body-file /tmp/smoke-body-23.html \
+  --out-html /tmp/smoke-tracked-23-sent.html >/tmp/smoke-reg-23-sent-out.txt 2>&1
+SENT_TOKEN=$(python3 -c "import json; print(json.load(open('/tmp/smoke-records-23-sent.json'))[0]['token'])")
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$SUP_SENT_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" mark-sent --token "$SENT_TOKEN" --gmail-message-id smoke-gmail-id-999 >/dev/null 2>&1
+SUP_SENT_CODE=0
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$SUP_SENT_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" supersede --token "$SENT_TOKEN" --reason "should fail" >/tmp/smoke-supersede-sent-out.txt 2>&1 || SUP_SENT_CODE=$?
+[ "$SUP_SENT_CODE" != "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-23-sent.json'))[0]
+ok = (r['state'] == 'sent' and r.get('gmail_message_id') == 'smoke-gmail-id-999')
+sys.exit(0 if ok else 1)" \
+  && pass "helper supersede on a sent token fails and the local record keeps its sent state + Gmail ID" \
+  || fail "helper supersede on a sent token fails and the local record keeps its sent state + Gmail ID"
+# Helper register against an unreachable tracker: exit 1, local record
+# with state untracked (recipient/subject/batch/message_ref), and a
+# printed line saying it was recorded locally as untracked.
+UNTRACKED_FILE=/tmp/smoke-records-23-untracked.json
+rm -f "$UNTRACKED_FILE"
+UNTRACKED_CODE=0
+TRACKER_BASE_URL="http://127.0.0.1:9" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$UNTRACKED_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "smoke-untracked-$(date +%s)" \
+  --subject "Smoke untracked" --html-body-file /tmp/smoke-body-23.html \
+  --out-html /tmp/smoke-tracked-23-untracked.html >/tmp/smoke-untracked-out.txt 2>&1 || UNTRACKED_CODE=$?
+[ "$UNTRACKED_CODE" != "0" ] && python3 -c "
+import json, sys
+rs = json.load(open('/tmp/smoke-records-23-untracked.json'))
+r = rs[0] if rs else {}
+ok = (len(rs) == 1 and r.get('state') == 'untracked'
+      and r.get('recipient') == 'recipient@example.com'
+      and r.get('subject') == 'Smoke untracked'
+      and r.get('batch') == 'smoke-test'
+      and r.get('message_ref', '').startswith('smoke-untracked-')
+      and r.get('token', '').startswith('untracked-'))
+sys.exit(0 if ok else 1)" \
+  && pass "helper register with unreachable tracker exits 1 and records untracked locally" \
+  || fail "helper register with unreachable tracker exits 1 and records untracked locally"
+grep -q "Recorded locally as untracked" /tmp/smoke-untracked-out.txt \
+  && pass "helper prints that the message was recorded locally as untracked" \
+  || fail "helper prints that the message was recorded locally as untracked"
+# Helper mark-sent against an unreachable tracker with an existing local
+# record: exit 1, record unchanged (still sent, same Gmail ID).
+MARK_UNREACH_CODE=0
+TRACKER_BASE_URL="http://127.0.0.1:9" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$SUP_SENT_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" mark-sent --token "$SENT_TOKEN" --gmail-message-id "another-gmail-id" >/tmp/smoke-mark-unreach-out.txt 2>&1 || MARK_UNREACH_CODE=$?
+[ "$MARK_UNREACH_CODE" != "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-23-sent.json'))[0]
+ok = (r['state'] == 'sent' and r.get('gmail_message_id') == 'smoke-gmail-id-999')
+sys.exit(0 if ok else 1)" \
+  && pass "helper mark-sent with unreachable tracker exits 1 and leaves the local record unchanged" \
+  || fail "helper mark-sent with unreachable tracker exits 1 and leaves the local record unchanged"
+# Helper mark-sent against an unreachable tracker with no local record:
+# exit 1, untracked record written for the token.
+NOREC_FILE=/tmp/smoke-records-23-norec.json
+rm -f "$NOREC_FILE"
+NOREC_CODE=0
+TRACKER_BASE_URL="http://127.0.0.1:9" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$NOREC_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" mark-sent --token "smoke-norec-token-abc123" --gmail-message-id "smoke-gmail-norec" >/tmp/smoke-mark-norec-out.txt 2>&1 || NOREC_CODE=$?
+[ "$NOREC_CODE" != "0" ] && python3 -c "
+import json, sys
+rs = json.load(open('/tmp/smoke-records-23-norec.json'))
+r = rs[0] if rs else {}
+ok = (len(rs) == 1 and r.get('state') == 'untracked'
+      and r.get('token') == 'smoke-norec-token-abc123'
+      and r.get('gmail_message_id') == 'smoke-gmail-norec')
+sys.exit(0 if ok else 1)" \
+  && pass "helper mark-sent with unreachable tracker and no local record exits 1 and records untracked" \
+  || fail "helper mark-sent with unreachable tracker and no local record exits 1 and records untracked"
 
 say "== Done: $([ "$FAIL" = 0 ] && echo ALL PASS || echo FAILURES PRESENT) =="
 exit "$FAIL"

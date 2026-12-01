@@ -79,6 +79,12 @@
  *                                        else the global default.
  *   POST /api/messages/:token/sent      Auth. Record Gmail message ID + time.
  *   POST /api/messages/:token/failed    Auth. Record a failed send attempt.
+ *   POST /api/messages/:token/superseded Auth. Mark a record superseded
+ *                                        (rollback): allowed from
+ *                                        registered / failed / retrying
+ *                                        only; sent and superseded are
+ *                                        terminal (409). Returns the
+ *                                        superseded_at timestamp.
  *   GET  /api/reports/token/:token      Auth. Per-token report. Optional
  *                                        query params include_same /
  *                                        include_different (both required
@@ -542,6 +548,10 @@ const SEND_TRANSITIONS = {
   sent: ['registered', 'retrying'],
   failed: ['registered', 'retrying', 'failed'],
   retrying: ['registered', 'failed'],
+  // Audit M5: supersede is allowed only from records that will never
+  // be sent. 'sent' and 'superseded' are terminal and are rejected by
+  // the generic check below (409).
+  superseded: ['registered', 'failed', 'retrying'],
 };
 
 async function handleMarkState(request, env, token, targetState) {
@@ -605,6 +615,25 @@ async function handleMarkState(request, env, token, targetState) {
       .bind(next, typeof body.reason === 'string' ? body.reason.slice(0, 1000) : null, token)
       .run();
     return jsonResponse({ token, state: next });
+  }
+
+  if (targetState === 'superseded') {
+    // Audit M5: supersede is a terminal state for records that will
+    // never be sent (rollback). Allowed only from registered, failed
+    // or retrying; sent and superseded are terminal and were already
+    // rejected above by the SEND_TRANSITIONS check (409).
+    await env.DB.prepare(
+      "UPDATE messages SET state = 'superseded', superseded_at = ?, superseded_reason = ? WHERE token = ?",
+    )
+      .bind(isoNow(), typeof body.reason === 'string' ? body.reason.slice(0, 1000) : null, token)
+      .run();
+    const updated = await getMessage(env, token);
+    return jsonResponse({
+      token,
+      state: 'superseded',
+      superseded_at: updated.superseded_at,
+      superseded_reason: updated.superseded_reason,
+    });
   }
 
   const updated = await getMessage(env, token);
@@ -769,6 +798,8 @@ function buildReport(msg, annotatedAll, override, eventPagination) {
     state: msg.state,
     gmail_message_id: msg.gmail_message_id,
     sent_at: msg.sent_at,
+    superseded_at: msg.superseded_at,
+    superseded_reason: msg.superseded_reason,
     expires_at: msg.expires_at,
     repeat_setting: repeatSettingResponse(setting),
     observed_request_count: annotatedAll.length,
@@ -1200,7 +1231,7 @@ export default {
       if (path === '/api/messages' && request.method === 'POST') {
         return await handleRegister(request, env);
       }
-      const markMatch = path.match(/^\/api\/messages\/([A-Za-z0-9._-]+)\/(sent|failed)$/);
+      const markMatch = path.match(/^\/api\/messages\/([A-Za-z0-9._-]+)\/(sent|failed|superseded)$/);
       if (markMatch && request.method === 'POST') {
         return await handleMarkState(request, env, markMatch[1], markMatch[2]);
       }

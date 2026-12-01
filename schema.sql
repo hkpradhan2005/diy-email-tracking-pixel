@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS messages (
   state            TEXT NOT NULL CHECK (state IN ('registered', 'retrying', 'sent', 'failed', 'superseded', 'untracked')),
   gmail_message_id TEXT,                          -- set when Gmail accepts the send
   sent_at          TEXT,                          -- ISO 8601, set when state becomes sent
+  superseded_at    TEXT,                          -- ISO 8601, set when state becomes superseded (v8)
+  superseded_reason TEXT,                         -- reason given when superseded, if any (v8)
   failure_reason   TEXT,                          -- set when a send attempt fails
   include_repeat_same_signal      INTEGER NOT NULL DEFAULT 0 CHECK (include_repeat_same_signal IN (0, 1)),
   include_repeat_different_signal INTEGER NOT NULL DEFAULT 1 CHECK (include_repeat_different_signal IN (0, 1)),
@@ -150,4 +152,13 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('default_include_repeat_diff
 -- Existing rows keep the behaviour they had (first-only rows still show
 -- only the first request; all rows still show every request). No data is
 -- deleted by this migration.
+-- ---------------------------------------------------------------------------
+
+-- ---------------------------------------------------------------------------
+-- v8 columns for the supersede path (audit M5). A D1 database created
+-- from the v7 schema needs these two statements once; databases created
+-- from this file already have the columns.
+--
+--   ALTER TABLE messages ADD COLUMN superseded_at TEXT;
+--   ALTER TABLE messages ADD COLUMN superseded_reason TEXT;
 -- ---------------------------------------------------------------------------
