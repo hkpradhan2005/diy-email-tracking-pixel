@@ -1,0 +1,1 @@
+{"description":"DIY email tracking pixel — Cloudflare Worker + D1 (Stage 1 build, code only)","devDependencies":{"wrangler":"^4.0.0"},"name":"email-tracking-pixel","private":true,"scripts":{"check":"node --check src/index.js && echo OK","deploy":"wrangler deploy","dev":"wrangler dev --local","smoke":"bash scripts/smoke-test.sh"},"version":"1.0.0"}

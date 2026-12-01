@@ -1,0 +1,54 @@
+# Section 5 Test Cases (T1–T16) — Checklist
+
+Source: design document Section 5.1 (`DIY_Email_Tracking_Pixel_v5.docx`).
+All testing uses the owner's own email addresses only — no customer or
+outreach contact is ever a test recipient.
+
+## How to read this list
+
+- **Before deployment (code-level)** — can run against the local Worker
+  (`wrangler dev --local`) or by code inspection. No Cloudflare account,
+  no email sending.
+- **After deployment** — needs the deployed Worker and real Gmail sends
+  between the owner's own inboxes.
+
+## Acceptance rules (Section 5.2)
+
+- T1, T4, T7, T10, T12, T13, T14, T15 must pass exactly as described. Any
+  failure stops the pilot until it is fixed and retested.
+- T2, T3, T5, T6, T8, T11 and T16 are characterisation tests: they pass by
+  documenting what actually happens (caching, automatic requests, forwarded
+  copies, sender-side requests and same- or different-signal repeats) and by
+  showing reports describe it as observed requests against a token. A "failure"
+  that is really the design working as documented (e.g. a repeat view
+  recording nothing, or an unopened email recording an automatic request) is
+  a pass, plus a required note in the reporting guidance.
+
+## Checklist
+
+| # | Test | When | Expected result | Status |
+|---|------|------|-----------------|--------|
+| T1 | Send a tracked test email from a sending Gmail account to the owner's personal test inbox; open it with images on | After deployment | Email arrives normally, appears in Sent with its Gmail message ID recorded against the send record, and at least one observed image request is recorded for the correct token within one minute | ☐ |
+| T2 | Open the same email again several times, in the same app and after clearing or changing clients where possible | After deployment | Report still presents observed requests, not an open count. A repeat view may record a new request or none at all (caching); either passes, provided the first observed time is unchanged and no report converts the total into "opened N times". See T15/T16 for the repeat-view configuration that controls how repeat requests appear in receipts | ☐ |
+| T3 | Receive a tracked email and do not open it; leave it untouched in the inbox | After deployment | No human open is inferred, whatever the data shows. An observed request may still be recorded (Apple Mail Privacy Protection, Gmail image proxy, preview, scanner) and passes only if reported as automatic or unknown, never as a human open. No request at all also passes | ☐ |
+| T4 | Open a tracked email with images blocked / turned off | After deployment | No observed request is recorded, and the report says "no image request observed", not "not opened" or "not read" | ☐ |
+| T5 | Open tracked emails in Gmail web, Gmail mobile, Apple Mail and Outlook | After deployment | Behaviour in each app is recorded, including any automatic request by Apple Mail Privacy Protection or the Gmail image proxy, and any caching that suppresses repeat requests, so reports can be interpreted correctly | ☐ |
+| T6 | Receive the email through a security scanner or preview that loads images automatically (if available in testing) | After deployment | The automatic request is visible in the data (e.g. a request within seconds of delivery, before a plausible human view) and is flagged as likely automatic in reporting guidance | ☐ |
+| T7 | Alter one character of a token and request that address; also call the registration and reporting endpoints without the API key and with a wrong key | Before deployment (code-level) | Nothing is recorded for the altered token, a blank 1×1 image is still returned, and both API calls are refused with 401 and create or reveal nothing. Covered by `scripts/smoke-test.sh` checks 2, 3 | ☐ |
+| T8 | Forward a tracked email to another of the owner's inboxes and open it there | After deployment | Any new request is recorded against the original message token and reported that way — as activity on a copy of that message — never attributed to the person the email was forwarded to, and never shown as a new recipient | ☐ |
+| T9 | Make D1 or the registration API unavailable, then send a test email | After deployment | The email still sends, without a pixel, is recorded as untracked in the sending flow's notes, and the owner is told it carries no tracking | ☐ |
+| T10 | Check the plain-text version of a tracked email | Before deployment (code-level) + after deployment | No image, code or visible difference from an untracked email. Code check: `track_send.py` leaves the plain-text part untouched (it only edits the HTML file) | ☐ |
+| T11 | Sender-side loads: verify in Sent using the no-load procedure, then separately open the Sent copy with images on, and open an inbox preview that renders HTML | After deployment | The no-load verification records no request. The deliberate Sent-folder view and preview are expected to be capable of requesting the pixel; any such requests are identified (by timing and by occurring before delivery to the recipient is plausible) and flagged as sender-side, not recipient activity. If sender-side requests cannot be told apart, that limit is written into the reporting guidance before the pilot | ☐ |
+| T12 | Send failures, retries and duplicates: force a send failure, retry it, register the same intended message twice with the same idempotency key, and attempt a retry after a successful send | Before deployment (code-level) + after deployment | The failed attempt leaves the record in failed with the reason stored; the retry reuses the same record and token through the retrying state and, on success, stores one Gmail message ID; the duplicate registration returns the existing token and creates no second record; the retry-after-success is blocked, with no second email sent. State machine + idempotency covered by `scripts/smoke-test.sh` checks 5, 8 | ☐ |
+| T13 | Kill-switch timing: turn the kill switch on, wait, then request a previously sent pixel at intervals; repeat turning it off | Before deployment (code-level) + after deployment | The image is still returned without error throughout, no request is logged more than 60 seconds after the switch was turned on, and logging resumes after it is turned off. The measured time is recorded in the test note. Timing check covered by `scripts/smoke-test.sh` check 9 (locally, the flag is read from D1 on every request with no caching) | ☐ |
+| T14 | Token expiry: create a test token with a short expiry, run the expiry job, then request its pixel and query its report | Before deployment (code-level) + after deployment | After expiry the pixel still returns the blank image, no new request is logged against a recipient, and the send record, recipient link and earlier request events for that token are gone from D1. Locally: set `RETENTION_DAYS` small or insert a short-lived record, then trigger the scheduled handler (`wrangler dev --test-scheduled`, `GET /__scheduled`) | ☐ |
+| T15 | Repeat-view configuration (Section 4.6): record a first request and at least two repeat requests for one test token, then run the same report in each mode — first only, all repeats, different-signal only, and with a per-message setting overriding the global default | Before deployment (code-level) + after deployment | The underlying events and the first observed time are identical in every run; only what the report shows changes, exactly as the mode table in Section 4.6 sets out, and each report names the mode and level that produced it. Switching a repeat to excluded hides it from that report without deleting the event. Code-level: `scripts/smoke-test.sh` checks 11–16 | ☐ |
+| T16 | Second view on another device or app: open a test email in one of the owner's apps, then open the same email in a different app or on a different device of the owner's, and also forward it to another of the owner's inboxes and open it there | After deployment (characterisation) | Whatever requests are recorded, they all stay on the original token. A request with a different user-agent / requesting-service signal may be shown as different-signal activity where Section 4.6 includes it; a request routed through the same proxy may show the same signal despite the different device, and a forwarded copy may show a different signal indistinguishable from a second device. The test passes only if no report claims a proven second device, a proven second person or the identity of a forwarded viewer. Code-level: `scripts/smoke-test.sh` check 17 (automatic different-signal repeat keeps its label; report note states the hard limit) | ☐ |
+
+## Notes
+
+- The owner sees a sample report for the test emails — worded in observed
+  requests, attributed to tokens — and approves its wording before any
+  live batch is tracked.
+- No test email is sent to anyone other than the owner's own addresses
+  during testing.

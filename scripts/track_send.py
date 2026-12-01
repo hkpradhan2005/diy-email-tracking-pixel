@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""Muse-side helper for the DIY email tracking pixel.
+
+This script NEVER sends email. It only:
+  * registers a message with the tracker API (server-side token generation),
+  * builds an HTML body with the tracking pixel <img> appended,
+  * records the send state + Gmail message ID in a local JSON file,
+  * queries observed-request reports, and toggles the kill switch.
+  * reads/sets the global default repeat-view choices (settings), which
+    decide whether repeat requests for a message appear in its report
+    when the message itself was registered without explicit choices and
+    its batch has no setting.
+
+Repeat views (design document Section 4.6): two independent
+include/exclude choices — repeats with the SAME request signal as an
+earlier request, and repeats with a DIFFERENT signal. The four modes
+they produce are first-only, same-signal-only, different-signal-only
+(the global default) and all. Set per message at registration, per
+batch (batch-settings command), or globally (settings command); most
+specific wins. Reports can also override the choices at report time.
+Events are ALWAYS logged in full regardless of the setting — the setting
+only changes what reports show. A different signal is only a clue: it
+could be a second device, a different app, a proxy change or a forwarded
+copy, and those cannot be told apart, so no repeat is ever reported as
+a proven second device, second person or forwarded viewer.
+
+Actual sending stays with the Gmail CLI flow (draft -> send -> verify in
+Sent). After `register`, use the produced HTML file as the --body of the
+Gmail draft/send command (with --html), then call `mark-sent` (or
+`mark-failed`) with the Gmail message ID from the Sent verification.
+
+Configuration (environment, or --base-url / --api-secret flags):
+  TRACKER_BASE_URL    e.g. https://email-tracking-pixel.<account>.workers.dev
+                      (or http://localhost:8787 for local wrangler dev)
+  TRACKER_API_SECRET  Bearer token for the tracker API. Never print it.
+
+Local records: sent/records.json next to this script (one entry per token).
+No real email addresses are hard-coded here; pass them as arguments.
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.request
+import urllib.error
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RECORDS_FILE = os.path.join(BASE_DIR, "sent", "records.json")
+
+PIXEL_IMG_TEMPLATE = (
+    '<img src="{pixel_url}" width="1" height="1" alt="" '
+    'style="display:none!important;visibility:hidden;max-height:0;max-width:0;opacity:0;" />'
+)
+
+
+def api_request(base_url, secret, method, path, payload=None):
+    url = base_url.rstrip("/") + path
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", "Bearer " + secret)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8"))
+        except Exception:
+            body = {"error": "HTTP %s" % e.code}
+        return e.code, body
+    except urllib.error.URLError as e:
+        return None, {"error": "Could not reach tracker at %s: %s" % (url, e.reason)}
+
+
+def load_records():
+    if not os.path.exists(RECORDS_FILE):
+        return []
+    with open(RECORDS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_records(records):
+    os.makedirs(os.path.dirname(RECORDS_FILE), exist_ok=True)
+    with open(RECORDS_FILE, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def find_record(records, token):
+    for r in records:
+        if r.get("token") == token:
+            return r
+    return None
+
+
+REPEAT_MODES = {
+    # mode name -> (include same-signal repeats, include different-signal repeats)
+    "first-only": (False, False),
+    "same-signal-only": (True, False),
+    "different-signal-only": (False, True),
+    "all": (True, True),
+}
+
+
+def mode_name(include_same, include_different):
+    for name, (same, different) in REPEAT_MODES.items():
+        if same == include_same and different == include_different:
+            return name
+    return "custom"
+
+
+def cmd_register(args):
+    payload = {
+        "sending_account": args.account,
+        "recipient": args.recipient,
+        "batch": args.batch,
+        "message_ref": args.message_ref,
+    }
+    # Per-message repeat-view choices (Section 4.6). Omit a field entirely
+    # to let it fall back to the batch setting, then the global default.
+    if args.include_same is not None:
+        payload["include_repeat_same_signal"] = args.include_same
+    if args.include_different is not None:
+        payload["include_repeat_different_signal"] = args.include_different
+    status, resp = api_request(
+        args.base_url,
+        args.api_secret,
+        "POST",
+        "/api/messages",
+        payload,
+    )
+    if status is None:
+        print("ERROR: " + resp["error"], file=sys.stderr)
+        return 1
+    if status not in (200, 201):
+        print("ERROR: registration failed (%s): %s" % (status, resp), file=sys.stderr)
+        return 1
+
+    token = resp["token"]
+    pixel_url = resp["pixel_url"]
+
+    with open(args.html_body_file, "r", encoding="utf-8") as f:
+        html = f.read()
+    img = PIXEL_IMG_TEMPLATE.format(pixel_url=pixel_url)
+    if "</body>" in html.lower():
+        # Insert just before the closing </body> (case-insensitive).
+        idx = html.lower().rfind("</body>")
+        tracked_html = html[:idx] + img + "\n" + html[idx:]
+    else:
+        tracked_html = html + "\n" + img + "\n"
+    with open(args.out_html, "w", encoding="utf-8") as f:
+        f.write(tracked_html)
+
+    records = load_records()
+    existing = find_record(records, token)
+    entry = {
+        "token": token,
+        "pixel_url": pixel_url,
+        "recipient": args.recipient,
+        "subject": args.subject,
+        "sending_account": args.account,
+        "batch": args.batch,
+        "message_ref": args.message_ref,
+        "state": resp.get("state", "registered"),
+        "repeat_setting": resp.get("repeat_setting"),
+        "duplicate_registration": resp.get("duplicate", False),
+        "expires_at": resp.get("expires_at"),
+        "gmail_message_id": None,
+        "sent_at": None,
+    }
+    if existing is None:
+        records.append(entry)
+    else:
+        existing.update(entry)
+    save_records(records)
+
+    print("Registered%s: token %s" % (" (duplicate — existing token returned)" if resp.get("duplicate") else "", token))
+    print("Pixel URL: " + pixel_url)
+    setting = resp.get("repeat_setting") or {}
+    print("Repeat-view setting: mode %s (level %s; same-signal %s, different-signal %s)" % (
+        setting.get("mode", "?"), setting.get("level", "?"),
+        "included" if setting.get("include_same_signal") else "excluded",
+        "included" if setting.get("include_different_signal") else "excluded",
+    ))
+    print("Tracked HTML written to: " + args.out_html)
+    print("Local record saved to: " + RECORDS_FILE)
+    print()
+    print("Next: send the email with the Gmail CLI using the tracked HTML as the")
+    print("body (draft -> send -> verify in Sent), then record the outcome:")
+    print("  python3 scripts/track_send.py mark-sent --token %s --gmail-message-id <gmail-id>" % token)
+    print("  (or mark-failed --token %s --reason \"...\" if the send fails)" % token)
+    return 0
+
+
+def cmd_mark_sent(args):
+    status, resp = api_request(
+        args.base_url,
+        args.api_secret,
+        "POST",
+        "/api/messages/%s/sent" % args.token,
+        {"gmail_message_id": args.gmail_message_id},
+    )
+    if status is None:
+        print("ERROR: " + resp["error"], file=sys.stderr)
+        return 1
+    if status != 200:
+        print("ERROR: mark-sent failed (%s): %s" % (status, resp), file=sys.stderr)
+        return 1
+    records = load_records()
+    rec = find_record(records, args.token)
+    if rec is not None:
+        rec["state"] = "sent"
+        rec["gmail_message_id"] = args.gmail_message_id
+        save_records(records)
+    print("Marked sent: token %s, Gmail message ID %s" % (args.token, args.gmail_message_id))
+    return 0
+
+
+def cmd_mark_failed(args):
+    status, resp = api_request(
+        args.base_url,
+        args.api_secret,
+        "POST",
+        "/api/messages/%s/failed" % args.token,
+        {"reason": args.reason, "retrying": args.retrying},
+    )
+    if status is None:
+        print("ERROR: " + resp["error"], file=sys.stderr)
+        return 1
+    if status != 200:
+        print("ERROR: mark-failed failed (%s): %s" % (status, resp), file=sys.stderr)
+        return 1
+    records = load_records()
+    rec = find_record(records, args.token)
+    if rec is not None:
+        rec["state"] = resp.get("state", "failed")
+        rec["failure_reason"] = args.reason
+        save_records(records)
+    print("Marked %s: token %s (%s)" % (resp.get("state", "failed"), args.token, args.reason))
+    if resp.get("state") == "retrying":
+        print("Retry reuses this same record and token — do not register again.")
+    return 0
+
+
+def cmd_report(args):
+    path = "/api/reports/token/%s" % args.token
+    # Report-time override (Section 4.6): both choices must be given
+    # together; it changes only what this report shows, never the events.
+    if args.include_same is not None or args.include_different is not None:
+        if args.include_same is None or args.include_different is None:
+            print("ERROR: report-time override needs both --include-same/--exclude-same and "
+                  "--include-different/--exclude-different", file=sys.stderr)
+            return 1
+        path += "?include_same=%d&include_different=%d" % (
+            1 if args.include_same else 0, 1 if args.include_different else 0)
+    status, resp = api_request(args.base_url, args.api_secret, "GET", path)
+    if status is None:
+        print("ERROR: " + resp["error"], file=sys.stderr)
+        return 1
+    if status != 200:
+        print("ERROR: report failed (%s): %s" % (status, resp), file=sys.stderr)
+        return 1
+    print("Token: %s" % resp["token"])
+    print("Recipient (intended): %s" % resp["recipient"])
+    print("Sending account: %s | Batch: %s | State: %s" % (resp["sending_account"], resp["batch"], resp["state"]))
+    print("Gmail message ID: %s | Sent at: %s" % (resp["gmail_message_id"], resp["sent_at"]))
+    setting = resp.get("repeat_setting") or {}
+    print("Repeat-view setting: mode %s (level %s; same-signal %s, different-signal %s)" % (
+        setting.get("mode", "?"), setting.get("level", "?"),
+        "included" if setting.get("include_same_signal") else "excluded",
+        "included" if setting.get("include_different_signal") else "excluded",
+    ))
+    if resp["observed_request_count"] == 0:
+        print("Observed image requests: none — report as 'no image request observed'.")
+    else:
+        # Receipt events are what the setting surfaces as receipts;
+        # additional requests are logged in full but excluded from receipts.
+        receipt_events = resp.get("receipt_events", resp.get("events", []))
+        additional = resp.get("additional_observed_requests", [])
+        print("Observed image requests (logged in full): %d" % resp["observed_request_count"])
+        print("Read receipt events (%s mode): %d" % (setting.get("mode", "?"), resp.get("receipt_count", len(receipt_events))))
+        print("First observed at: %s | Most recent: %s" % (resp["first_observed_at"], resp["last_observed_at"]))
+        for e in receipt_events:
+            print("  receipt - %s [%s, %s] %s" % (e["observed_at"], e["classification"], e.get("signal_relation", "?"), e.get("label", "")))
+        for e in additional:
+            print("  additional observed request (excluded from receipt) - %s [%s, %s] %s" % (
+                e["observed_at"], e["classification"], e.get("signal_relation", "?"), e.get("label", "")))
+    print("Note: observed requests are attributed to the message token, not to a")
+    print("person, and are never proof that the email was opened or read. A")
+    print("different signal is only a clue — it could be a second device, a")
+    print("different app, a proxy change or a forwarded copy — never a proven")
+    print("second device, second person or forwarded viewer.")
+    return 0
+
+
+def cmd_settings(args):
+    if args.set is not None:
+        include_same, include_different = REPEAT_MODES[args.set]
+        status, resp = api_request(
+            args.base_url,
+            args.api_secret,
+            "POST",
+            "/api/settings",
+            {
+                "default_include_repeat_same_signal": include_same,
+                "default_include_repeat_different_signal": include_different,
+            },
+        )
+        if status is None:
+            print("ERROR: " + resp["error"], file=sys.stderr)
+            return 1
+        if status != 200:
+            print("ERROR: settings update failed (%s): %s" % (status, resp), file=sys.stderr)
+            return 1
+        print("Global default repeat-view mode is now: %s (same-signal %s, different-signal %s)" % (
+            resp["default_repeat_mode_name"],
+            "included" if resp["default_include_repeat_same_signal"] else "excluded",
+            "included" if resp["default_include_repeat_different_signal"] else "excluded",
+        ))
+        print("Applies to messages registered after this change that supply no")
+        print("own choices and whose batch has no setting; existing messages")
+        print("keep the setting they were registered with.")
+        return 0
+    status, resp = api_request(args.base_url, args.api_secret, "GET", "/api/settings")
+    if status is None:
+        print("ERROR: " + resp["error"], file=sys.stderr)
+        return 1
+    if status != 200:
+        print("ERROR: settings read failed (%s): %s" % (status, resp), file=sys.stderr)
+        return 1
+    print("Kill switch: %s (logging %s)" % (resp["kill_switch"], "enabled" if resp["logging_enabled"] else "stopped"))
+    print("Global default repeat-view mode: %s (same-signal %s, different-signal %s)" % (
+        resp["default_repeat_mode_name"],
+        "included" if resp["default_include_repeat_same_signal"] else "excluded",
+        "included" if resp["default_include_repeat_different_signal"] else "excluded",
+    ))
+    return 0
+
+
+def cmd_batch_settings(args):
+    path = "/api/batches/%s/settings" % args.batch
+    if args.get:
+        status, resp = api_request(args.base_url, args.api_secret, "GET", path)
+        if status is None:
+            print("ERROR: " + resp["error"], file=sys.stderr)
+            return 1
+        if status == 404:
+            print("Batch %s has no repeat-view setting — it falls back to the global default." % args.batch)
+            return 0
+        if status != 200:
+            print("ERROR: batch settings read failed (%s): %s" % (status, resp), file=sys.stderr)
+            return 1
+        print("Batch %s repeat-view mode: %s (same-signal %s, different-signal %s)" % (
+            resp["batch"], resp["mode"],
+            "included" if resp["include_repeat_same_signal"] else "excluded",
+            "included" if resp["include_repeat_different_signal"] else "excluded",
+        ))
+        return 0
+    if args.clear:
+        status, resp = api_request(args.base_url, args.api_secret, "DELETE", path)
+        if status is None:
+            print("ERROR: " + resp["error"], file=sys.stderr)
+            return 1
+        if status != 200:
+            print("ERROR: batch settings clear failed (%s): %s" % (status, resp), file=sys.stderr)
+            return 1
+        print("Batch %s repeat-view setting cleared (had one: %s). Later registrations in this "
+              "batch fall back to the global default unless they supply their own choices."
+              % (args.batch, resp.get("had_setting")))
+        return 0
+    payload = {}
+    if args.include_same is not None:
+        payload["include_repeat_same_signal"] = args.include_same
+    if args.include_different is not None:
+        payload["include_repeat_different_signal"] = args.include_different
+    if not payload:
+        print("ERROR: give at least one of --include-same/--exclude-same or "
+              "--include-different/--exclude-different (or --get / --clear)", file=sys.stderr)
+        return 1
+    status, resp = api_request(args.base_url, args.api_secret, "POST", path, payload)
+    if status is None:
+        print("ERROR: " + resp["error"], file=sys.stderr)
+        return 1
+    if status != 200:
+        print("ERROR: batch settings update failed (%s): %s" % (status, resp), file=sys.stderr)
+        return 1
+    print("Batch %s repeat-view mode is now: %s (same-signal %s, different-signal %s)" % (
+        resp["batch"], resp["mode"],
+        "included" if resp["include_repeat_same_signal"] else "excluded",
+        "included" if resp["include_repeat_different_signal"] else "excluded",
+    ))
+    print("Applies to messages registered after this change in this batch that")
+    print("supply no own choices; existing messages keep their own setting.")
+    return 0
+
+
+def cmd_kill_switch(args):
+    status, resp = api_request(
+        args.base_url,
+        args.api_secret,
+        "POST",
+        "/api/kill-switch",
+        {"logging_enabled": args.on},
+    )
+    if status is None:
+        print("ERROR: " + resp["error"], file=sys.stderr)
+        return 1
+    if status != 200:
+        print("ERROR: kill-switch failed (%s): %s" % (status, resp), file=sys.stderr)
+        return 1
+    print(
+        "Kill switch is now: %s (logging %s)"
+        % (resp["kill_switch"], "stopped" if resp["kill_switch"] == "on" else "enabled")
+    )
+    print("Logging stops (or resumes) within 60 seconds; the pixel keeps being served either way.")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="DIY email tracking pixel — Muse-side helper (never sends email).")
+    parser.add_argument("--base-url", default=os.environ.get("TRACKER_BASE_URL", ""),
+                        help="Tracker base URL (or TRACKER_BASE_URL env var)")
+    parser.add_argument("--api-secret", default=os.environ.get("TRACKER_API_SECRET", ""),
+                        help="Tracker API secret (or TRACKER_API_SECRET env var)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("register", help="Register a message and build the tracked HTML body.")
+    p.add_argument("--recipient", required=True)
+    p.add_argument("--account", required=True, help="Sending Gmail account")
+    p.add_argument("--batch", default=None)
+    p.add_argument("--message-ref", required=True)
+    p.add_argument("--subject", required=True)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--include-same", dest="include_same", action="store_true",
+                   help="Include same-signal repeats in this message's receipts")
+    g.add_argument("--exclude-same", dest="include_same", action="store_false",
+                   help="Exclude same-signal repeats from this message's receipts")
+    p.set_defaults(include_same=None)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--include-different", dest="include_different", action="store_true",
+                   help="Include different-signal repeats in this message's receipts")
+    g.add_argument("--exclude-different", dest="include_different", action="store_false",
+                   help="Exclude different-signal repeats from this message's receipts")
+    p.set_defaults(include_different=None)
+    # (Repeat-view choices, Section 4.6: omit a choice to let it fall back
+    # to the batch setting, then the global default. Default when nothing
+    # is set anywhere: different-signal-only. Events are always logged in
+    # full either way — the setting only changes reports.)
+    p.add_argument("--html-body-file", required=True, help="HTML email body to add the pixel to")
+    p.add_argument("--out-html", required=True, help="Where to write the tracked HTML body")
+    p.set_defaults(func=cmd_register)
+
+    p = sub.add_parser("mark-sent", help="Record a successful Gmail send against a token.")
+    p.add_argument("--token", required=True)
+    p.add_argument("--gmail-message-id", required=True)
+    p.set_defaults(func=cmd_mark_sent)
+
+    p = sub.add_parser("mark-failed", help="Record a failed send attempt against a token.")
+    p.add_argument("--token", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--retrying", action="store_true", help="A retry of the same message is under way")
+    p.set_defaults(func=cmd_mark_failed)
+
+    p = sub.add_parser("report", help="Show observed requests for a token.")
+    p.add_argument("--token", required=True)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--include-same", dest="include_same", action="store_true",
+                   help="Report-time override: include same-signal repeats in this report")
+    g.add_argument("--exclude-same", dest="include_same", action="store_false",
+                   help="Report-time override: exclude same-signal repeats from this report")
+    p.set_defaults(include_same=None)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--include-different", dest="include_different", action="store_true",
+                   help="Report-time override: include different-signal repeats in this report")
+    g.add_argument("--exclude-different", dest="include_different", action="store_false",
+                   help="Report-time override: exclude different-signal repeats from this report")
+    p.set_defaults(include_different=None)
+    # (Both choices must be given together for an override; it changes
+    # only what this report shows, never the stored events.)
+    p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("kill-switch", help="Enable or disable logging.")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--on", action="store_true", help="Resume logging")
+    g.add_argument("--off", action="store_true", help="Stop logging (pixel still served)")
+    p.set_defaults(func=cmd_kill_switch)
+
+    p = sub.add_parser("settings", help="Show or set the global default repeat-view mode.")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--get", action="store_true", help="Show current settings")
+    g.add_argument("--set", choices=["first-only", "same-signal-only", "different-signal-only", "all"],
+                   help="Set the global default repeat-view mode (used by registrations that "
+                        "supply no own choices and whose batch has no setting)")
+    p.set_defaults(func=cmd_settings)
+
+    p = sub.add_parser("batch-settings", help="Show, set or clear a batch's repeat-view setting.")
+    p.add_argument("--batch", required=True)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--get", action="store_true", help="Show the batch's setting (if any)")
+    g.add_argument("--clear", action="store_true", help="Clear the batch's setting (falls back to global default)")
+    p.set_defaults(get=False, clear=False)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--include-same", dest="include_same", action="store_true",
+                   help="Include same-signal repeats for this batch")
+    g.add_argument("--exclude-same", dest="include_same", action="store_false",
+                   help="Exclude same-signal repeats for this batch")
+    p.set_defaults(include_same=None)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--include-different", dest="include_different", action="store_true",
+                   help="Include different-signal repeats for this batch")
+    g.add_argument("--exclude-different", dest="include_different", action="store_false",
+                   help="Exclude different-signal repeats for this batch")
+    p.set_defaults(include_different=None)
+    p.set_defaults(func=cmd_batch_settings)
+
+    args = parser.parse_args()
+    if not args.base_url:
+        parser.error("Tracker base URL is required (--base-url or TRACKER_BASE_URL)")
+    if not args.api_secret:
+        parser.error("Tracker API secret is required (--api-secret or TRACKER_API_SECRET)")
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

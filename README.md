@@ -1,0 +1,269 @@
+# DIY Email Tracking Pixel — Stage 1 (build only)
+
+A free, self-hosted tracking pixel for emails sent from Gmail — including
+emails sent programmatically or by an assistant/agent. No relay service, no
+browser extension, no subscription.
+
+How it works: at send time the sending flow registers the message with the
+Worker, which returns a unique signed token and pixel URL. A 1×1 transparent
+image with that URL is appended to the HTML body of the email. When anything
+(a mail app, an image proxy, a privacy service, a scanner) requests the
+image, the Worker records an **observed image request** against the token.
+Reports say "image request observed at [time] for this message token" —
+never "opened" and never "read", because automatic loads happen and caching
+can hide repeat views.
+
+Design document: `~/workspace/your_files/diy-email-tracking-pixel/DIY_Email_Tracking_Pixel_v5.docx`
+(confirmed defaults: `*.workers.dev` address, 90-day retention, primary
+Gmail account tested first, internal tests then a named pilot batch;
+repeat-view default: different-signal repeats only, Section 4.6).
+
+## Layout
+
+```
+email-tracking-pixel/
+├── src/index.js            Cloudflare Worker (pixel + API + expiry job)
+├── schema.sql              D1 schema (messages, events, settings)
+├── wrangler.toml           Worker config, D1 binding, daily cron trigger
+├── package.json            wrangler as a local dev dependency
+├── scripts/
+│   ├── track_send.py       Muse-side helper: register / build HTML / mark sent|failed / report
+│   └── smoke-test.sh       End-to-end checks against a running Worker (local or deployed)
+├── sent/                   Local send records (JSON) written by track_send.py
+└── TESTS.md                Section 5 test cases (T1–T16) as a checklist
+```
+
+## Prerequisites
+
+- A free Cloudflare account (owner's own account; sign-up at
+  https://dash.cloudflare.com — no paid plan needed).
+- Node.js 18+ and npm (for Wrangler, installed locally in this project).
+- `wrangler` — installed locally with `npm install` in this directory
+  (never installed globally; nothing here is deployed yet).
+
+## Setup (deployment — NOT done yet)
+
+1. Install dependencies (local only, no Cloudflare contact):
+   ```sh
+   cd ~/workspace/email-tracking-pixel
+   npm install
+   ```
+
+2. Log in to Cloudflare (one of):
+   ```sh
+   wrangler login            # interactive browser sign-in, owner does this
+   ```
+   or, for non-interactive use, export a Cloudflare API token that has
+   Workers + D1 permissions:
+   ```sh
+   export CLOUDFLARE_API_TOKEN=<CF_API_TOKEN>
+   ```
+   Never write the token into any file in this project.
+
+3. Create the D1 database and record its ID in `wrangler.toml`:
+   ```sh
+   wrangler d1 create email-tracking-pixel
+   # copy the returned database_id into wrangler.toml (replacing <D1_DATABASE_ID>)
+   wrangler d1 execute email-tracking-pixel --file=./schema.sql
+   ```
+
+4. Set the two secrets (never in code, docs or email):
+   ```sh
+   wrangler secret put TRACKER_API_SECRET   # Bearer token for the API routes
+   wrangler secret put SIGNING_SECRET       # HMAC key used to sign tokens
+   ```
+   Generate each with, e.g. `openssl rand -hex 32`. Keep them in the
+   owner's secure store; the sending system needs `TRACKER_API_SECRET`
+   (as `TRACKER_API_SECRET` env var) to call the API, and nothing else.
+
+5. Deploy:
+   ```sh
+   wrangler deploy
+   ```
+   Note the `*.workers.dev` URL it prints — that is the tracking address
+   (e.g. `https://email-tracking-pixel.<account>.workers.dev`).
+
+6. Smoke-test the deployed Worker:
+   ```sh
+   TRACKER_BASE_URL=https://<your-worker>.workers.dev \
+   TRACKER_API_SECRET=<TRACKER_API_SECRET> \
+   bash scripts/smoke-test.sh
+   ```
+
+## Local development / testing (no Cloudflare account needed)
+
+```sh
+npm install
+npx wrangler dev --local --port 8787
+# in another terminal, apply the schema to the local D1:
+npx wrangler d1 execute email-tracking-pixel --local --file=./schema.sql
+# set secrets for the local dev server via a .dev.vars file (git-ignored):
+#   TRACKER_API_SECRET=<TRACKER_API_SECRET>
+#   SIGNING_SECRET=<SIGNING_SECRET>
+# then run the smoke tests against it:
+TRACKER_BASE_URL=http://localhost:8787 TRACKER_API_SECRET=<TRACKER_API_SECRET> bash scripts/smoke-test.sh
+```
+
+To trigger the scheduled expiry job locally, run wrangler dev with
+`--test-scheduled` and request `http://localhost:8787/__scheduled`.
+
+## Sending flow (Muse-side, Gmail CLI — the helper never sends email)
+
+```sh
+# 1. Register the message and build the HTML body with the pixel appended.
+python3 scripts/track_send.py register \
+  --recipient recipient@example.com \
+  --account sender@example.com \
+  --batch "internal-test" \
+  --message-ref "test-001" \
+  --subject "Test email" \
+  --exclude-same --include-different \
+  --html-body-file body.html \
+  --out-html body-tracked.html
+#    -> prints the token + pixel URL, writes sent/records.json entry (state: registered)
+#    --exclude-same / --include-different are the per-message repeat-view
+#    choices (Section 4.6; see "Repeat views" below). Omit a choice to let
+#    it fall back to the batch setting, then the global default
+#    (different-signal-only).
+
+# 2. Send with the Gmail CLI as normal, using the tracked HTML as the body
+#    (draft -> send -> verify in Sent). See scripts/track_send.py --help.
+
+# 3. Record the outcome against the same token (no duplicate on retry):
+python3 scripts/track_send.py mark-sent --token <token> --gmail-message-id <gmail-id>
+# or, if the send failed:
+python3 scripts/track_send.py mark-failed --token <token> --reason "Gmail rate limit"
+
+# 4. Check observed requests for a token:
+python3 scripts/track_send.py report --token <token>
+```
+
+Environment for the helper (or pass `--base-url` / `--api-secret` flags):
+```sh
+export TRACKER_BASE_URL=https://<your-worker>.workers.dev
+export TRACKER_API_SECRET=<TRACKER_API_SECRET>
+```
+
+Local records live in `sent/records.json` (one entry per token: recipient,
+subject, account, batch, state, Gmail message ID, pixel URL). That file is
+the sending flow's own record; the Worker (D1) is the record of observed
+requests.
+
+## Repeat views (Section 4.6)
+
+When the same email is opened a second time, or on a separate device, the
+pixel may be requested again. Whether those repeat requests appear in a
+report is configurable, as **two independent include/exclude choices**:
+
+- **Same-signal repeats** — a later request whose signal matches an
+  earlier request for the same token (same mail app, or the same proxy).
+- **Different-signal repeats** — a later request whose signal differs
+  from every earlier request for the token.
+
+The **request signal** is a hash of the normalised user-agent plus the
+country and network (ASN) Cloudflare reports for the request. The first
+observed request for a token establishes the baseline signal. The hash
+is stored in `events.signal`; no raw IP address is stored.
+
+The two choices produce four modes:
+
+| Mode | Same signal | Different signal | What the report shows |
+|---|---|---|---|
+| `first-only` | Exclude | Exclude | Whether any request was observed, and the first observed time. No repeat count |
+| `all` | Include | Include | First time, most recent time and the total number of observed requests — still never an open count |
+| `different-signal-only` (**global default**) | Exclude | Include | First time, plus later different-signal requests, labelled only as "additional request with a different app/device signal" |
+| `same-signal-only` | Include | Exclude | First time, plus repeats in the same app. Different-signal activity is hidden — available, but not recommended |
+
+**Three levels, most specific wins** — global default, then a batch
+setting, then per-message choices at registration. Every report states
+the mode and the level that produced it.
+
+```sh
+# Per message (registration flags; omit a choice to fall back):
+python3 scripts/track_send.py register --include-same --include-different ...   # all
+python3 scripts/track_send.py register --exclude-same --exclude-different ...  # first-only
+# Per batch:
+python3 scripts/track_send.py batch-settings --batch "round-2" --include-same --include-different
+python3 scripts/track_send.py batch-settings --batch "round-2" --get
+python3 scripts/track_send.py batch-settings --batch "round-2" --clear
+# Global default:
+python3 scripts/track_send.py settings --get
+python3 scripts/track_send.py settings --set different-signal-only   # or first-only / all / same-signal-only
+```
+
+**Report-time override** — the same two choices can be given when
+reading a report, to re-run it in another mode without touching the
+stored events:
+
+```sh
+python3 scripts/track_send.py report --token <token> --include-same --include-different
+# (Direct API: GET /api/reports/token/<token>?include_same=1&include_different=1)
+```
+
+Report behaviour (`report` command, or `GET /api/reports/token/<token>`):
+
+- The **first** observed request is always the headline receipt.
+- Included repeats appear as receipt events with their signal relation
+  (`same` / `different`) and label; excluded repeats are listed
+  separately as **additional observed requests**, visible, not hidden,
+  and not counted as receipts.
+- **Events are ALWAYS logged to D1 in full**, whatever the setting. The
+  setting only changes what reports surface — never what is stored. A
+  repeat that is automatic (proxy, privacy service, scanner) or
+  sender-side keeps that classification label in every mode; the setting
+  never promotes it into a recipient view.
+- **Hard limit, stated in every report:** a different signal is only a
+  clue — it could be a second device, a different app, a proxy change,
+  or a forwarded copy, and those cannot be told apart. No repeat is ever
+  reported as a proven second device, second person, or forwarded viewer.
+  A request routed through the same proxy may show the same signal
+  despite a different device, and a cached repeat may record nothing at
+  all. No report ever presents a total as "opened N times".
+
+Migration note: a D1 database created from the earlier two-mode schema
+(`repeat_mode` 'first-only'/'all' + `default_repeat_mode` setting) needs
+the migration statements in `schema.sql` (commented block at the end):
+add the two new columns and backfill them from `repeat_mode` ('all' ->
+both included, 'first-only' -> neither), add `events.signal`, create
+`batch_settings`, seed the new global-default rows, delete the old
+`default_repeat_mode` row, and drop the old `repeat_mode` column.
+Existing rows keep the behaviour they had. No data is deleted.
+
+## Kill switch
+
+```sh
+python3 scripts/track_send.py kill-switch --off   # stop logging (pixel still served)
+python3 scripts/track_send.py kill-switch --on    # resume logging
+```
+Takes effect within 60 seconds (the flag is read from D1 on every pixel
+request, with no caching). Requests inside that window may still be logged.
+
+## Security notes
+
+- Tokens are random (128-bit) + HMAC-signed; a guessed or edited token
+  records nothing and still returns the blank image.
+- The API requires `Authorization: Bearer <TRACKER_API_SECRET>` on every
+  route except the pixel itself and `/healthz`. A wrong/missing key gets
+  401 and records nothing.
+- No raw IP addresses are stored. D1 holds the token, recipient link,
+  send state, Gmail message ID, timestamps, user-agent, country code and
+  the request-signal hash (used only to compare repeat requests).
+- Cloudflare itself processes every pixel request and keeps its own
+  infrastructure logs on its own retention schedule — deleting expired
+  tokens from D1 does not delete Cloudflare's platform logs.
+- Tokens expire after `RETENTION_DAYS` (90). The daily expiry job deletes
+  the send record, recipient link and all observed-request events for
+  expired tokens.
+
+## Rollback (summary — full procedure in the design document)
+
+1. `kill-switch --off` (logging stops within 60 seconds; images already
+   sent keep loading cleanly).
+2. Stop embedding the pixel in new emails; mark leftover registered /
+   failed / retrying records superseded.
+3. Verify: request a previously sent pixel and confirm nothing new is
+   logged; send an untracked test email and confirm it arrives with no
+   pixel.
+4. On the owner's instruction, export then delete D1 records, or let the
+   expiry job delete them. Removing the Worker/D1 entirely is the final,
+   optional step.
