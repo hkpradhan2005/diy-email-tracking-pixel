@@ -276,7 +276,7 @@ def tracker_error_text(resp):
     return str(resp)
 
 
-def mark_conflict(base_url, secret, token, resp, supplied):
+def mark_conflict(base_url, secret, token, resp, supplied, action=None):
     """Handle a 409 from a mark call (v10, F-16). A 409 means the
     tracker already holds an outcome for this token that conflicts
     with the one just supplied — a different Gmail message ID, or a
@@ -287,7 +287,18 @@ def mark_conflict(base_url, secret, token, resp, supplied):
     Gmail ID, then return exit code 1 for manual reconciliation. The
     409 body itself carries no stored Gmail ID, so the report read is
     how the stored ID is learned; if that read also fails, the
-    conflict is still reported from the 409 alone."""
+    conflict is still reported from the 409 alone.
+
+    v11 (F-17): one exception — when the attempted action was
+    supersede and the token report shows the tracker already holds
+    the record superseded, the local record is reconciled to
+    superseded with the server timestamp and the pending markers
+    cleared, and 0 is returned. This is defence in depth for a
+    tracker that predates the idempotent-supersede fix: a current
+    tracker answers the retry with the idempotent 200 instead of
+    409, so this path never fires against it. The reconcile is
+    scoped to supersede only — a 409 on mark-sent / mark-failed
+    still leaves the local record untouched."""
     print("ERROR: tracker rejected the confirmation (%s)" % tracker_error_text(resp), file=sys.stderr)
     status, report = api_request(base_url, secret, "GET", "/api/reports/token/%s" % token)
     if status == 200 and isinstance(report, dict):
@@ -296,6 +307,27 @@ def mark_conflict(base_url, secret, token, resp, supplied):
             % (report.get("state"), report.get("gmail_message_id"), report.get("sent_at")),
             file=sys.stderr,
         )
+        if action == "superseded" and report.get("state") == "superseded":
+            records = load_records()
+            local = find_record(records, token)
+            if local is not None:
+                clear_pending_confirmation(local)
+                local["state"] = "superseded"
+                if report.get("superseded_at"):
+                    local["superseded_at"] = report["superseded_at"]
+                if report.get("superseded_reason"):
+                    local["superseded_reason"] = report["superseded_reason"]
+                save_records(records)
+            print(
+                "The tracker already holds this record superseded "
+                "(superseded at %s); the local record was reconciled to "
+                "superseded and the pending markers cleared."
+                % report.get("superseded_at"),
+                file=sys.stderr,
+            )
+            if local is None:
+                print("No local record for this token — nothing updated locally.", file=sys.stderr)
+            return 0
     else:
         print(
             "Could not read the tracker record to compare (HTTP %s)."
@@ -661,8 +693,10 @@ def cmd_mark_failed(args):
 
 def cmd_supersede(args):
     """Mark a record superseded (audit M5, rollback): the message will
-    never be sent. Allowed from registered / failed / retrying only;
-    the Worker rejects sent and already-superseded records with 409."""
+    never be sent. Allowed from registered / failed / retrying only.
+    The Worker rejects a sent record with 409; an already-superseded
+    record is answered with the idempotent 200 (v11, F-17), so a retry
+    after a lost response reconciles automatically."""
     payload = {}
     if args.reason:
         payload["reason"] = args.reason
@@ -684,12 +718,15 @@ def cmd_supersede(args):
         )
     if status == 409:
         # v10 (F-16): the tracker already holds a conflicting outcome
-        # (e.g. the record is already sent or superseded). Do not
-        # overwrite the local record — report the conflict for manual
-        # reconciliation.
+        # (e.g. the record is already sent). Do not overwrite the
+        # local record — report the conflict for manual reconciliation.
+        # v11 (F-17): when the tracker already holds the record
+        # superseded, mark_conflict reconciles the local record
+        # instead (defence in depth for a pre-v11 tracker).
         return mark_conflict(
             args.base_url, args.api_secret, args.token, resp,
             "supersede reason %r" % args.reason if args.reason else None,
+            action="superseded",
         )
     if status != 200:
         # v10 (F-16): an HTTP error from the tracker (e.g. 500) must
@@ -711,13 +748,23 @@ def cmd_supersede(args):
         clear_pending_confirmation(rec)
         rec["state"] = "superseded"
         rec["superseded_at"] = resp.get("superseded_at")
-        if args.reason:
+        # v11 (F-17): the server's stored reason wins when present —
+        # an idempotent retry carries the reason from the original
+        # supersede, and a missing or different retry reason must not
+        # overwrite it. Fall back to the retry's reason, then to the
+        # reason already on the local record.
+        if resp.get("superseded_reason"):
+            rec["superseded_reason"] = resp["superseded_reason"]
+        elif args.reason:
             rec["superseded_reason"] = args.reason
         save_records(records)
-    print("Marked superseded: token %s (superseded at %s%s)" % (
+    shown_reason = (resp.get("superseded_reason") or args.reason
+                    or (rec.get("superseded_reason") if rec is not None else None))
+    print("Marked superseded: token %s (superseded at %s%s)%s" % (
         args.token,
         resp.get("superseded_at"),
-        "; reason: %s" % args.reason if args.reason else "",
+        "; reason: %s" % shown_reason if shown_reason else "",
+        " — already superseded, original timestamp kept" if resp.get("idempotent") else "",
     ))
     if rec is None:
         print("No local record for this token — nothing updated locally.")

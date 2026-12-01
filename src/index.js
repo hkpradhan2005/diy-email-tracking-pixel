@@ -610,8 +610,10 @@ const SEND_TRANSITIONS = {
   failed: ['registered', 'retrying', 'failed'],
   retrying: ['registered', 'failed'],
   // Audit M5: supersede is allowed only from records that will never
-  // be sent. 'sent' and 'superseded' are terminal and are rejected by
-  // the generic check below (409).
+  // be sent. A 'sent' record is terminal and is rejected by the
+  // generic check below (409); an already-'superseded' record is
+  // answered by the idempotent branch in handleMarkState (200, v11
+  // F-17), never by the generic check.
   superseded: ['registered', 'failed', 'retrying'],
 };
 
@@ -642,6 +644,22 @@ async function handleMarkState(request, env, token, targetState) {
       409,
       'Message already sent with a different Gmail message ID; conflicting confirmation rejected',
     );
+  }
+
+  // Fix (F-17, v11): repeating a successful supersede is idempotent,
+  // exactly like repeating mark-sent with the same Gmail ID. The same
+  // request is accepted again (200) so a caller whose first response
+  // was lost can recover; the stored superseded_at is returned, never
+  // a new timestamp. Superseding a SENT record is still a conflict —
+  // it falls through to the generic check below, which rejects it.
+  if (targetState === 'superseded' && msg.state === 'superseded') {
+    return jsonResponse({
+      token,
+      state: msg.state,
+      superseded_at: msg.superseded_at,
+      superseded_reason: msg.superseded_reason,
+      idempotent: true,
+    });
   }
 
   // A retry of a message that actually went out is blocked, not sent again.
@@ -724,8 +742,9 @@ async function handleMarkState(request, env, token, targetState) {
   if (targetState === 'superseded') {
     // Audit M5: supersede is a terminal state for records that will
     // never be sent (rollback). Allowed only from registered, failed
-    // or retrying; sent and superseded are terminal and were already
-    // rejected above by the SEND_TRANSITIONS check (409). Conditional
+    // or retrying; a sent record is rejected above by the
+    // SEND_TRANSITIONS check (409), and an already-superseded record
+    // is answered by the idempotent branch above (200). Conditional
     // UPDATE as above (v9, Finding 3).
     const res = await env.DB.prepare(
       "UPDATE messages SET state = 'superseded', superseded_at = ?, superseded_reason = ? WHERE token = ? AND state IN ('registered', 'failed', 'retrying')",
@@ -734,6 +753,18 @@ async function handleMarkState(request, env, token, targetState) {
       .run();
     if ((res.meta ? res.meta.changes : 0) === 0) {
       const now = await getMessage(env, token);
+      // v11 (F-17): a concurrent supersede won the race — the record
+      // is already superseded, so answer the idempotent 200 with the
+      // stored timestamp instead of a 409.
+      if (now && now.state === 'superseded') {
+        return jsonResponse({
+          token,
+          state: 'superseded',
+          superseded_at: now.superseded_at,
+          superseded_reason: now.superseded_reason,
+          idempotent: true,
+        });
+      }
       return errorResponse(
         409,
         `Cannot move send record from state "${now ? now.state : 'unknown'}" to "superseded"`,

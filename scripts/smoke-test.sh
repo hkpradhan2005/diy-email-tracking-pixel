@@ -456,7 +456,8 @@ printf '%s' "$HELPER_PAGE2" | grep -qF "$HELPER_TOTAL" \
 
 # 23. Supersede path + untracked recording (audit M5, T20).
 # API-level: supersede from registered -> 200 with superseded_at;
-# again -> 409; from sent -> 409; from failed and from retrying -> 200.
+# again -> idempotent 200 with the ORIGINAL superseded_at (v11, F-17);
+# from sent -> 409; from failed and from retrying -> 200.
 # Helper-level (throwaway records files via TRACKER_RECORDS_FILE, so the
 # real sent/records.json is untouched): helper supersede updates the
 # local record; helper supersede on a sent token fails and preserves
@@ -468,8 +469,14 @@ SUP_RESP=$(api POST "/api/messages/$SUP_TOKEN/superseded" '{"reason":"smoke test
 [ "$(code)" = "200" ] && printf '%s' "$SUP_RESP" | grep -q '"state":"superseded"' && printf '%s' "$SUP_RESP" | grep -q '"superseded_at":"20' \
   && pass "supersede from registered returns 200 with state superseded + superseded_at" \
   || fail "supersede from registered returns 200 with state superseded + superseded_at (got $(code))"
-api POST "/api/messages/$SUP_TOKEN/superseded" '{}' >/dev/null
-[ "$(code)" = "409" ] && pass "supersede from superseded is rejected (409)" || fail "supersede from superseded is rejected (409) (got $(code))"
+# v11 (F-17): repeating the supersede is idempotent — 200 with the
+# ORIGINAL superseded_at, never a new timestamp.
+SUP_AT1=$(printf '%s' "$SUP_RESP" | python3 -c "import sys,json;print(json.load(sys.stdin).get('superseded_at',''))")
+SUP_RESP2=$(api POST "/api/messages/$SUP_TOKEN/superseded" '{}')
+SUP_AT2=$(printf '%s' "$SUP_RESP2" | python3 -c "import sys,json;print(json.load(sys.stdin).get('superseded_at',''))")
+[ "$(code)" = "200" ] && printf '%s' "$SUP_RESP2" | grep -q '"idempotent":true' && [ -n "$SUP_AT1" ] && [ "$SUP_AT2" = "$SUP_AT1" ] \
+  && pass "repeat supersede returns idempotent 200 with the original superseded_at" \
+  || fail "repeat supersede returns idempotent 200 with the original superseded_at (got $(code), at1=$SUP_AT1 at2=$SUP_AT2)"
 api POST "/api/messages/$TOKEN/superseded" '{}' >/dev/null
 [ "$(code)" = "409" ] && pass "supersede from sent is rejected (409)" || fail "supersede from sent is rejected (409) (got $(code))"
 SUP_FAIL_JSON=$(api POST /api/messages "{\"sending_account\":\"sender@example.com\",\"recipient\":\"recipient@example.com\",\"batch\":\"smoke-test\",\"message_ref\":\"smoke-supersede-fail-$(date +%s)\"}")
@@ -957,13 +964,135 @@ ok = (len(rs) == 1 and rs[0]['token'] == '$V10_REG_TOKEN' and rs[0]['state'] == 
 sys.exit(0 if ok else 1)" \
   && pass "re-registered record stays a single registered record with the same token" \
   || fail "re-registered record stays a single registered record with the same token"
-# Mocked HTTP 500 / 409 cases (F-16) + mock F-15 cases: 27 assertions.
+# Mocked HTTP 500 / 409 cases (F-16) + mock F-15 cases: 39 assertions.
 if [ -f "$PROJECT_DIR/scripts/helper-error-test.py" ]; then
   if python3 "$PROJECT_DIR/scripts/helper-error-test.py" >/tmp/smoke-helper-error-test.txt 2>&1; then
-    pass "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 27 assertions)"
+    pass "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 39 assertions)"
   else
-    fail "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 27 assertions)"
+    fail "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 39 assertions)"
     cat /tmp/smoke-helper-error-test.txt
+  fi
+else
+  fail "helper-error-test.py is missing"
+fi
+
+# 27. v11 review fix (T23, finding F-17): a supersede whose response
+# was lost must reconcile on retry. The Worker now answers a repeat
+# supersede with the idempotent 200 (original superseded_at); the
+# helper reconciles the local record and clears the pending markers.
+# The lost response is simulated faithfully: the Worker is superseded
+# by a direct API call (so the local record never heard about it),
+# then the local record is given exactly the pending markers a lost
+# response would have left, and the helper supersede retry must
+# reconcile it. The old-Worker 409 + report-read reconcile path
+# cannot be produced by the live Worker, so it is covered by the mock
+# cases in scripts/helper-error-test.py (39 assertions) at the end of
+# this check instead.
+printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-27.html
+F17_LOST_REF="smoke-v11-lost-$(date +%s)"
+F17_LOST_FILE=/tmp/smoke-records-27-lost.json
+rm -f "$F17_LOST_FILE" /tmp/smoke-tracked-27-lost.html
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$F17_LOST_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "$F17_LOST_REF" \
+  --subject "Smoke v11 lost supersede" --html-body-file /tmp/smoke-body-27.html \
+  --out-html /tmp/smoke-tracked-27-lost.html >/dev/null 2>&1
+F17_LOST_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/smoke-records-27-lost.json'))[0]['token'])")
+F17_LOST_RESP=$(api POST "/api/messages/$F17_LOST_TOKEN/superseded" '{"reason":"smoke f17"}')
+F17_LOST_AT=$(printf '%s' "$F17_LOST_RESP" | python3 -c "import sys,json;print(json.load(sys.stdin).get('superseded_at',''))")
+[ "$(code)" = "200" ] && [ -n "$F17_LOST_AT" ] \
+  && pass "setup: direct-API supersede succeeds (Worker superseded, local record still registered)" \
+  || fail "setup: direct-API supersede succeeds (Worker superseded, local record still registered) (got $(code))"
+# Simulate the lost response: the local record keeps exactly what
+# pending_confirmation would have written after a lost response.
+python3 -c "
+import json
+p = '/tmp/smoke-records-27-lost.json'
+rs = json.load(open(p))
+r = rs[0]
+r['confirmation_pending'] = True
+r['pending_action'] = 'superseded'
+r['superseded_reason'] = 'smoke f17'
+json.dump(rs, open(p, 'w'), indent=2)"
+F17_RETRY_CODE=0
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$F17_LOST_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" supersede --token "$F17_LOST_TOKEN" >/tmp/smoke-supersede-27-lost-out.txt 2>&1 || F17_RETRY_CODE=$?
+[ "$F17_RETRY_CODE" = "0" ] \
+  && pass "helper supersede retry after a lost response exits 0" \
+  || fail "helper supersede retry after a lost response exits 0 (got $F17_RETRY_CODE)"
+python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-27-lost.json'))[0]
+ok = (r['state'] == 'superseded'
+      and r.get('superseded_at') == '$F17_LOST_AT'
+      and r.get('superseded_reason') == 'smoke f17'
+      and 'confirmation_pending' not in r
+      and 'pending_action' not in r)
+sys.exit(0 if ok else 1)" \
+  && pass "retry reconciles the local record (superseded, original server timestamp + reason, markers cleared)" \
+  || fail "retry reconciles the local record (superseded, original server timestamp + reason, markers cleared)"
+grep -q "already superseded" /tmp/smoke-supersede-27-lost-out.txt \
+  && pass "retry output notes the idempotent supersede (original timestamp kept)" \
+  || fail "retry output notes the idempotent supersede (original timestamp kept)"
+# Superseding a sent record is still a conflict (409), not idempotent.
+F17_SENT_REF="smoke-v11-sent-$(date +%s)"
+F17_SENT_FILE=/tmp/smoke-records-27-sent.json
+rm -f "$F17_SENT_FILE" /tmp/smoke-tracked-27-sent.html
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$F17_SENT_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "$F17_SENT_REF" \
+  --subject "Smoke v11 sent" --html-body-file /tmp/smoke-body-27.html \
+  --out-html /tmp/smoke-tracked-27-sent.html >/dev/null 2>&1
+F17_SENT_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/smoke-records-27-sent.json'))[0]['token'])")
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$F17_SENT_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" mark-sent --token "$F17_SENT_TOKEN" --gmail-message-id smoke-v11-gmail-1 >/dev/null 2>&1
+F17_SENT_CODE=0
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$F17_SENT_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" supersede --token "$F17_SENT_TOKEN" --reason "should fail" >/dev/null 2>&1 || F17_SENT_CODE=$?
+[ "$F17_SENT_CODE" != "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-27-sent.json'))[0]
+ok = (r['state'] == 'sent' and r.get('gmail_message_id') == 'smoke-v11-gmail-1')
+sys.exit(0 if ok else 1)" \
+  && pass "helper supersede of a sent record fails and the local record keeps its sent state + Gmail ID" \
+  || fail "helper supersede of a sent record fails and the local record keeps its sent state + Gmail ID"
+# Reason precedence: a retry with a different reason must not
+# overwrite the server's stored reason, and the timestamp is unchanged.
+F17_REASON_REF="smoke-v11-reason-$(date +%s)"
+F17_REASON_FILE=/tmp/smoke-records-27-reason.json
+rm -f "$F17_REASON_FILE" /tmp/smoke-tracked-27-reason.html
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$F17_REASON_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "$F17_REASON_REF" \
+  --subject "Smoke v11 reason" --html-body-file /tmp/smoke-body-27.html \
+  --out-html /tmp/smoke-tracked-27-reason.html >/dev/null 2>&1
+F17_REASON_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/smoke-records-27-reason.json'))[0]['token'])")
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$F17_REASON_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" supersede --token "$F17_REASON_TOKEN" --reason "original reason" >/dev/null 2>&1
+F17_REASON_AT=$(python3 -c "import json;print(json.load(open('/tmp/smoke-records-27-reason.json'))[0].get('superseded_at',''))")
+F17_REASON_CODE=0
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$F17_REASON_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" supersede --token "$F17_REASON_TOKEN" --reason "different reason" >/dev/null 2>&1 || F17_REASON_CODE=$?
+[ "$F17_REASON_CODE" = "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-27-reason.json'))[0]
+ok = (r['state'] == 'superseded'
+      and r.get('superseded_reason') == 'original reason'
+      and r.get('superseded_at') == '$F17_REASON_AT')
+sys.exit(0 if ok else 1)" \
+  && pass "retry with a different reason keeps the stored reason and the original timestamp" \
+  || fail "retry with a different reason keeps the stored reason and the original timestamp"
+# Mocked old-Worker 409 + report-read reconcile cases (F-17 defence
+# in depth) + mock idempotent-200 cases: 13 new assertions, 40 total.
+if [ -f "$PROJECT_DIR/scripts/helper-error-test.py" ]; then
+  if python3 "$PROJECT_DIR/scripts/helper-error-test.py" >/tmp/smoke-helper-error-test-27.txt 2>&1; then
+    pass "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 39 assertions)"
+  else
+    fail "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 39 assertions)"
+    cat /tmp/smoke-helper-error-test-27.txt
   fi
 else
   fail "helper-error-test.py is missing"

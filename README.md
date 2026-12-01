@@ -30,10 +30,10 @@ email-tracking-pixel/
 │   ├── track_send.py       Muse-side helper: register / build HTML / mark sent|failed / report
 │   ├── node-router-test.mjs  Regression test: rejected handlers return 500 JSON (Finding 6)
 │   ├── node-atomicity-test.mjs  Node tests: atomic mark-sent + concurrent duplicate registration (v9, T21)
-│   ├── helper-error-test.py  Python tests: helper on mocked HTTP 500 / 409 + F-15 refusal (v10, T22)
+│   ├── helper-error-test.py  Python tests: helper on mocked HTTP 500 / 409 + F-15 refusal (v10, T22) + F-17 idempotent supersede (v11, T23)
 │   └── smoke-test.sh       End-to-end checks against a running Worker (local or deployed)
 ├── sent/                   Local send records (JSON) written by track_send.py
-└── TESTS.md                Section 5 test cases (T1–T22) as a checklist
+└── TESTS.md                Section 5 test cases (T1–T23) as a checklist
 ```
 
 ## Prerequisites
@@ -112,7 +112,7 @@ the daily expiry job locally. The smoke suite's check 20 uses it for
 the 105-token expiry run; without the flag that check is skipped, not
 failed.
 
-The full suite has 103 checks (numbered 0–26) and prints `ALL PASS`
+The full suite has 110 checks (numbered 0–27) and prints `ALL PASS`
 when every check passes; run it twice in a row after any change, as a
 single passing run can hide order-dependent state.
 
@@ -457,7 +457,43 @@ and covered by `scripts/smoke-test.sh` check 26 and `TESTS.md` T22.
    unchanged: 1 on failure, 0 on success. The HTTP 500 / 409 cases
    cannot be produced by the live Worker on demand, so they are
    covered by a mock-tracker test, `scripts/helper-error-test.py`
-   (27 assertions, stdlib only), run as part of smoke check 26.
+   (39 assertions, stdlib only; 27 for F-15/F-16 and 12 for F-17),
+   run as part of smoke check 26 and again in check 27.
+
+## v11 review fix — finding F-17 (T23)
+
+Owner independent review of the v10 code (register r1.0) found one
+further genuine issue: a supersede whose response was lost could not
+reconcile on retry. It is fixed in the code and covered by
+`scripts/smoke-test.sh` check 27 (and the repeat-supersede assertion
+in check 23) and `TESTS.md` T23.
+
+1. **Idempotent repeat supersede (Worker).** `handleMarkState` now
+   answers a supersede for a record that is already superseded with
+   200 carrying the stored `superseded_at` and `superseded_reason`
+   plus `idempotent: true` — the same treatment mark-sent already
+   had for a repeated confirmation. The stored timestamp is returned,
+   never a new one. A concurrent supersede that loses the race gets
+   the same idempotent 200 from the conditional-UPDATE 0-rows path.
+   Superseding a SENT record still returns 409: sent is terminal and
+   must never become superseded.
+2. **Reason precedence on the helper's 200 path.** When
+   `track_send.py supersede` succeeds, the local record takes the
+   server's stored reason when the response carries one; else the
+   retry's reason; else the reason already on the local record. A
+   retry with a different reason, or with no reason, never overwrites
+   the stored reason. The retry output notes the idempotent supersede
+   ("already superseded, original timestamp kept").
+3. **Defence in depth in the conflict path (helper).** If the tracker
+   still returns 409 for an already-superseded record (a tracker that
+   predates this fix), `mark_conflict` reads the token report and,
+   when it shows the record superseded, reconciles the local record
+   to superseded with the server timestamp and clears the pending
+   markers (exit 0). This reconcile is scoped to supersede only: a
+   409 whose report shows sent, or cannot be read, stays a conflict
+   (exit 1, local record untouched, pending markers kept), and 409s
+   on mark-sent / mark-failed are unchanged. Mark-failed retries are
+   unchanged (re-marking failed already returns 200).
 
 ## Kill switch
 

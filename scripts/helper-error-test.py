@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Helper-level tests for the v10 review fixes (TESTS.md T22, F-15/F-16).
+"""Helper-level tests for the v10/v11 review fixes (TESTS.md T22/T23,
+F-15/F-16/F-17).
 
 Runs in plain Python (no wrangler, no network, no D1): a mock tracker
 HTTP server on 127.0.0.1 answers register / mark / report calls with
@@ -21,6 +22,14 @@ Covered:
          A 409 conflict must leave the local record untouched and
          report the tracker's stored Gmail ID (read back from a token
          report — the 409 body itself carries none).
+  F-17 — a supersede retry after a lost response must reconcile: the
+         mock idempotent 200 (original timestamp, stored reason)
+         reconciles a pending supersede, a retry with a different
+         reason keeps the stored reason, and an old-Worker 409 whose
+         token report shows superseded reconciles through the
+         mark_conflict path, while a 409 whose report shows sent (or
+         cannot be read) stays a conflict with the local record
+         untouched.
 
 Usage:
   python3 scripts/helper-error-test.py
@@ -397,6 +406,129 @@ def run_scenarios(base_url):
           and "failure_reason" not in rec
           and "confirmation_pending" not in rec
           and "tracker_status" not in rec,
+          json.dumps(rec))
+
+    # --- F-17: idempotent-200 supersede retry reconciles a pending supersede
+    # The mock answers the retry with the idempotent 200 a v11 tracker
+    # returns for an already-superseded record (original timestamp,
+    # stored reason), as if the first response had been lost.
+    MOCK["mark_status"] = 200
+    MOCK["mark_body"] = {"token": "mock-token-f17", "state": "superseded",
+                         "superseded_at": "2026-12-01T01:00:00.000Z",
+                         "superseded_reason": "original reason", "idempotent": True}
+    f17_pend = os.path.join(tmp, "records-f17-pending.json")
+    seed_records(f17_pend, [base_record(
+        "mock-token-f17", "registered",
+        confirmation_pending=True, pending_action="superseded",
+        superseded_reason="original reason",
+    )])
+    code, out = run_helper(base_url, f17_pend, [
+        "supersede", "--token", "mock-token-f17",
+    ])
+    check("F-17: supersede retry after a lost response exits 0 (idempotent 200)", code == 0, "exit %d: %s" % (code, out))
+    rec = load_records(f17_pend)[0]
+    check("F-17: retry reconciles the local record (superseded, original server timestamp + reason)",
+          rec["state"] == "superseded"
+          and rec.get("superseded_at") == "2026-12-01T01:00:00.000Z"
+          and rec.get("superseded_reason") == "original reason",
+          json.dumps(rec))
+    check("F-17: reconciled record has no pending markers left",
+          "confirmation_pending" not in rec and "pending_action" not in rec,
+          json.dumps(rec))
+    check("F-17: retry output notes the idempotent supersede (original timestamp kept)",
+          "already superseded" in out, out)
+
+    # --- F-17: reason precedence — a retry with a different reason must
+    # not overwrite the server's stored reason.
+    f17_reason = os.path.join(tmp, "records-f17-reason.json")
+    seed_records(f17_reason, [base_record(
+        "mock-token-f17", "registered",
+        confirmation_pending=True, pending_action="superseded",
+        superseded_reason="original reason",
+    )])
+    code, out = run_helper(base_url, f17_reason, [
+        "supersede", "--token", "mock-token-f17", "--reason", "different reason",
+    ])
+    check("F-17: retry with a different reason exits 0 (idempotent 200)", code == 0, "exit %d: %s" % (code, out))
+    rec = load_records(f17_reason)[0]
+    check("F-17: stored reason wins — local reason stays the original, timestamp unchanged",
+          rec["state"] == "superseded"
+          and rec.get("superseded_reason") == "original reason"
+          and rec.get("superseded_at") == "2026-12-01T01:00:00.000Z",
+          json.dumps(rec))
+
+    # --- F-17: old-Worker 409 + report showing superseded reconciles
+    # (defence in depth — mark_conflict path, for a tracker that
+    # predates the idempotent-supersede fix).
+    MOCK["mark_status"] = 409
+    MOCK["mark_body"] = {"error": 'Cannot move send record from state "superseded" to "superseded"'}
+    MOCK["report_status"] = 200
+    MOCK["report_body"] = {
+        "token": "mock-token-f17", "state": "superseded",
+        "gmail_message_id": None, "sent_at": None,
+        "superseded_at": "2026-12-01T01:00:00.000Z",
+        "superseded_reason": "original reason",
+    }
+    f17_old = os.path.join(tmp, "records-f17-old-worker.json")
+    seed_records(f17_old, [base_record(
+        "mock-token-f17", "registered",
+        confirmation_pending=True, pending_action="superseded",
+        superseded_reason="original reason",
+    )])
+    code, out = run_helper(base_url, f17_old, [
+        "supersede", "--token", "mock-token-f17",
+    ])
+    check("F-17: old-Worker 409 with a superseded report reconciles (exit 0)", code == 0, "exit %d: %s" % (code, out))
+    rec = load_records(f17_old)[0]
+    check("F-17: reconciled record is superseded with the server timestamp + reason, markers cleared",
+          rec["state"] == "superseded"
+          and rec.get("superseded_at") == "2026-12-01T01:00:00.000Z"
+          and rec.get("superseded_reason") == "original reason"
+          and "confirmation_pending" not in rec
+          and "pending_action" not in rec,
+          json.dumps(rec))
+
+    # --- F-17: old-Worker 409 + report showing sent stays a conflict --
+    MOCK["report_body"] = {
+        "token": "mock-token-f17", "state": "sent",
+        "gmail_message_id": "tracker-stored-gmail-1",
+        "sent_at": "2026-12-01T00:00:00.000Z",
+    }
+    f17_sent = os.path.join(tmp, "records-f17-sent.json")
+    seed_records(f17_sent, [base_record(
+        "mock-token-f17", "registered",
+        confirmation_pending=True, pending_action="superseded",
+        superseded_reason="original reason",
+    )])
+    code, out = run_helper(base_url, f17_sent, [
+        "supersede", "--token", "mock-token-f17",
+    ])
+    check("F-17: old-Worker 409 with a sent report stays a conflict (exit 1)", code == 1, "exit %d" % code)
+    rec = load_records(f17_sent)[0]
+    check("F-17: sent-report conflict leaves the local record untouched (pending markers kept)",
+          rec["state"] == "registered"
+          and rec.get("confirmation_pending") is True
+          and rec.get("pending_action") == "superseded",
+          json.dumps(rec))
+
+    # --- F-17: old-Worker 409 + unreadable report stays a conflict ----
+    MOCK["report_status"] = 500
+    MOCK["report_body"] = {"error": "Internal error"}
+    f17_noreport = os.path.join(tmp, "records-f17-no-report.json")
+    seed_records(f17_noreport, [base_record(
+        "mock-token-f17", "registered",
+        confirmation_pending=True, pending_action="superseded",
+        superseded_reason="original reason",
+    )])
+    code, out = run_helper(base_url, f17_noreport, [
+        "supersede", "--token", "mock-token-f17",
+    ])
+    check("F-17: old-Worker 409 with an unreadable report stays a conflict (exit 1)", code == 1, "exit %d" % code)
+    rec = load_records(f17_noreport)[0]
+    check("F-17: unreadable-report conflict leaves the local record untouched (pending markers kept)",
+          rec["state"] == "registered"
+          and rec.get("confirmation_pending") is True
+          and rec.get("pending_action") == "superseded",
           json.dumps(rec))
 
 
