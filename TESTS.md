@@ -1,6 +1,6 @@
 # Section 5 Test Cases (T1–T16) — Checklist
 
-Source: design document Section 5.1 (`DIY_Email_Tracking_Pixel_v6.docx`).
+Source: design document Section 5.1 (`DIY_Email_Tracking_Pixel_v7.docx`).
 All testing uses the owner's own email addresses only — no customer or
 outreach contact is ever a test recipient.
 
@@ -23,6 +23,8 @@ outreach contact is ever a test recipient.
   that is really the design working as documented (e.g. a repeat view
   recording nothing, or an unopened email recording an automatic request) is
   a pass, plus a required note in the reporting guidance.
+- T17, T18 and T19 are code-level review fixes (v7) and must also pass
+  before deployment.
 
 ## Checklist
 
@@ -52,3 +54,11 @@ outreach contact is ever a test recipient.
   live batch is tracked.
 - No test email is sent to anyone other than the owner's own addresses
   during testing.
+
+## v7 review fixes (T17)
+
+| # | Test | When | Expected result | Status |
+|---|------|------|-----------------|--------|
+| T17 | Review fixes (Section 4.7): expire >100 tokens together; report a 25-message batch; duplicate registration after send; repeat mark-sent (same / conflicting Gmail ID); paged event report | Before deployment (code-level) | Expiry deletes all expired tokens in one run (verified locally with 105 tokens); batch report uses 3 combined queries and pages with limit/offset; duplicate after send is blocked 409 preserving Gmail ID/sent time with no helper HTML written; repeat mark-sent with same ID succeeds, conflicting ID 409; paged report discloses truncation with complete totals. Covered by `scripts/smoke-test.sh` check 19 (5 checks) and check 20 (automated 105-token expiry run) | ☑ Local pass 1 Dec 2026 |
+| T18 | Router awaits async handlers (Section 4.7, Finding 6): a handler that rejects must be caught by the router and returned as a 500 JSON error, never escape as an unhandled promise rejection | Before deployment (code-level) | With a D1 stub that throws on every call, register / token-report / kill-switch requests each return 500 with `{"error":"Internal error"}`; with a working stub D1 the same register returns 201. Covered by `scripts/node-router-test.mjs`, run as `scripts/smoke-test.sh` check 21 | ☑ Local pass 1 Dec 2026 |
+| T19 | Helper report wording and event pagination flags (Section 4.7, Finding 7): helper output must never overstate tracking as a read receipt, and must expose the API's event pagination | Before deployment (code-level) | `track_send.py report --token <token> --event-limit 1` prints "Included observed image requests", lists events as "included observed request - …", discloses pagination ("Event details are paginated: showing 1 of N … Totals above cover all observed requests"), and contains no "read receipt" wording and no old "receipt -" prefix; `--event-offset 1` shows the next page with the same complete totals. Covered by `scripts/smoke-test.sh` check 22 (6 checks) | ☑ Local pass 1 Dec 2026 |

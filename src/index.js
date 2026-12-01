@@ -446,6 +446,25 @@ async function handleRegister(request, env) {
     .bind(idempotencyKey)
     .first();
   if (existing) {
+    // Fix (Finding 3): an already-sent record must never produce a
+    // second send-ready result. Block the duplicate registration,
+    // and preserve the stored Gmail message ID and sent time in the
+    // response so the caller can recover the original send details
+    // instead of overwriting them locally.
+    if (existing.state === 'sent') {
+      return jsonResponse(
+        {
+          error: 'Message already sent; duplicate registration blocked',
+          token: existing.token,
+          state: existing.state,
+          gmail_message_id: existing.gmail_message_id,
+          sent_at: existing.sent_at,
+          duplicate: true,
+          blocked: true,
+        },
+        409,
+      );
+    }
     return jsonResponse(
       {
         token: existing.token,
@@ -529,6 +548,30 @@ async function handleMarkState(request, env, token, targetState) {
   const body = (await readJson(request)) || {};
   const msg = await getMessage(env, token);
   if (!msg) return errorResponse(404, 'No send record for this token');
+
+  // Fix (Finding 4): repeating a successful mark-sent confirmation
+  // is idempotent. The same Gmail message ID is accepted again (200)
+  // so a caller whose first response was lost can recover; a
+  // different Gmail message ID for an already-sent record is a
+  // conflict and is rejected (409).
+  if (targetState === 'sent' && msg.state === 'sent') {
+    if (!body.gmail_message_id || typeof body.gmail_message_id !== 'string') {
+      return errorResponse(400, 'gmail_message_id is required when marking a message sent');
+    }
+    if (body.gmail_message_id === msg.gmail_message_id) {
+      return jsonResponse({
+        token,
+        state: msg.state,
+        gmail_message_id: msg.gmail_message_id,
+        sent_at: msg.sent_at,
+        idempotent: true,
+      });
+    }
+    return errorResponse(
+      409,
+      'Message already sent with a different Gmail message ID; conflicting confirmation rejected',
+    );
+  }
 
   // A retry of a message that actually went out is blocked, not sent again.
   if (targetState === 'retrying' && msg.state === 'sent') {
@@ -635,25 +678,58 @@ const REPORT_NOTE =
   'second person, or forwarded viewer. A cached repeat may record nothing at all. ' +
   'The repeat-view setting filters what this report shows; it never changes what is logged.';
 
-// override: null, or { include_same_signal, include_different_signal } from
-// a report-time override (?include_same=&include_different=). An override
-// changes only what this report shows — never the stored events.
-async function reportForToken(env, msg, override) {
-  const stats = await env.DB.prepare(
-    `SELECT COUNT(*) AS n, MIN(observed_at) AS first_observed_at, MAX(observed_at) AS last_observed_at
-       FROM events WHERE token = ?`,
-  )
-    .bind(msg.token)
-    .first();
-  const events = await env.DB.prepare(
-    'SELECT observed_at, user_agent, country, signal, classification FROM events WHERE token = ? ORDER BY observed_at ASC, id ASC LIMIT 500',
-  )
-    .bind(msg.token)
-    .all();
-  const annotated = await annotateEvents(events.results || []);
+// Pagination helpers (Findings 2 and 5).
+// Event details: ?event_limit (default 500, max 1000) and
+// ?event_offset (default 0). Message lists (batch / recipient):
+// ?limit (default 25, max 100) and ?offset (default 0). Invalid
+// values fall back to the defaults rather than failing the report.
+function parseIntParam(request, name, fallback, max) {
+  const raw = new URL(request.url).searchParams.get(name);
+  if (raw === null) return fallback;
+  const n = parseInt(raw, 10);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(n, max);
+}
+function parseEventPagination(request) {
+  if (!request) return { limit: 500, offset: 0 };
+  return {
+    limit: parseIntParam(request, 'event_limit', 500, 1000),
+    offset: parseIntParam(request, 'event_offset', 0, Number.MAX_SAFE_INTEGER),
+  };
+}
+function parseListPagination(request) {
+  return {
+    limit: parseIntParam(request, 'limit', 25, 100),
+    offset: parseIntParam(request, 'offset', 0, Number.MAX_SAFE_INTEGER),
+  };
+}
+function pageSlice(items, pagination) {
+  return items.slice(pagination.offset, pagination.offset + pagination.limit);
+}
+function paginationMeta(pagination, total) {
+  const returned = Math.max(0, Math.min(pagination.limit, total - pagination.offset));
+  const hasMore = pagination.offset + returned < total;
+  return {
+    limit: pagination.limit,
+    offset: pagination.offset,
+    total,
+    returned,
+    truncated: hasMore || pagination.offset > 0,
+    has_more: hasMore,
+    next_offset: hasMore ? pagination.offset + returned : null,
+  };
+}
 
-  // The setting in effect: an explicit report-time override, or the
-  // setting stored on the send record at registration.
+// Build a report object from a message and its COMPLETE annotated
+// event list. Totals (observed_request_count, receipt_count) are
+// always calculated across all events, never across only the page
+// returned. The detail arrays (events, receipt_events,
+// additional_observed_requests) are the requested event page, and
+// events_pagination discloses the page size, total and whether the
+// detail list was truncated (Finding 5). Previously the detail query
+// silently stopped at 500 rows while the headline totals covered
+// every event, so filtered counts could not be reconciled.
+function buildReport(msg, annotatedAll, override, eventPagination) {
   let setting;
   if (override) {
     setting = {
@@ -674,9 +750,16 @@ async function reportForToken(env, msg, override) {
       levels: null,
     };
   }
-
-  const receiptEvents = annotated.filter((e) => isReceiptEvent(e, setting));
-  const additionalRequests = annotated.filter((e) => !isReceiptEvent(e, setting));
+  const receiptAll = annotatedAll.filter((e) => isReceiptEvent(e, setting));
+  const additionalAll = annotatedAll.filter((e) => !isReceiptEvent(e, setting));
+  const pagedEvents = pageSlice(annotatedAll, eventPagination);
+  // Receipt / additional pages are slices of their own full lists
+  // using the same limit/offset, so each list is independently
+  // pageable and its total is disclosed alongside it.
+  const pagedReceipt = pageSlice(receiptAll, eventPagination);
+  const pagedAdditional = pageSlice(additionalAll, eventPagination);
+  const firstObserved = annotatedAll.length ? annotatedAll[0].observed_at : null;
+  const lastObserved = annotatedAll.length ? annotatedAll[annotatedAll.length - 1].observed_at : null;
   return {
     token: msg.token,
     recipient: msg.recipient,
@@ -688,19 +771,46 @@ async function reportForToken(env, msg, override) {
     sent_at: msg.sent_at,
     expires_at: msg.expires_at,
     repeat_setting: repeatSettingResponse(setting),
-    observed_request_count: stats ? stats.n : 0,
-    receipt_count: receiptEvents.length,
-    first_observed_at: stats ? stats.first_observed_at : null,
-    last_observed_at: stats ? stats.last_observed_at : null,
-    // Observed requests that count as read receipts under this mode.
-    receipt_events: receiptEvents,
-    // Observed requests excluded from the receipt under this mode.
-    // They are still logged in full — listed here, not hidden.
-    additional_observed_requests: additionalRequests,
-    // Observed requests are attributed to the message token, not to a person.
-    events: annotated,
+    observed_request_count: annotatedAll.length,
+    receipt_count: receiptAll.length,
+    additional_observed_request_count: additionalAll.length,
+    first_observed_at: firstObserved,
+    last_observed_at: lastObserved,
+    events_total: annotatedAll.length,
+    events_pagination: paginationMeta(eventPagination, annotatedAll.length),
+    events_truncated: paginationMeta(eventPagination, annotatedAll.length).truncated,
+    receipt_events: pagedReceipt,
+    receipt_events_total: receiptAll.length,
+    additional_observed_requests: pagedAdditional,
+    additional_observed_requests_total: additionalAll.length,
+    events: pagedEvents,
     note: REPORT_NOTE,
   };
+}
+
+// override: null, or { include_same_signal, include_different_signal } from
+// a report-time override (?include_same=&include_different=). An override
+// changes only what this report shows — never the stored events.
+// preFetchedEvents: when supplied (batch / recipient reports), the
+// complete event rows for this token, so no per-token query is made.
+async function reportForToken(env, msg, override, eventPagination, preFetchedEvents) {
+  const ep = eventPagination || { limit: 500, offset: 0 };
+  let rows;
+  if (preFetchedEvents) {
+    rows = preFetchedEvents;
+  } else {
+    // No silent LIMIT: fetch the complete event list for this token
+    // so totals are complete (Finding 5). Pagination is applied in
+    // buildReport and disclosed in events_pagination.
+    const events = await env.DB.prepare(
+      'SELECT observed_at, user_agent, country, signal, classification FROM events WHERE token = ? ORDER BY observed_at ASC, id ASC',
+    )
+      .bind(msg.token)
+      .all();
+    rows = events.results || [];
+  }
+  const annotated = await annotateEvents(rows);
+  return buildReport(msg, annotated, override, ep);
 }
 
 // Parse a report-time override from the query string. Both choices must
@@ -738,17 +848,50 @@ async function handleReportToken(env, request, token) {
   if (!msg) return errorResponse(404, 'No send record for this token');
   const { override, error } = parseReportOverride(request);
   if (error) return errorResponse(400, error);
-  return jsonResponse(await reportForToken(env, msg, override));
+  return jsonResponse(await reportForToken(env, msg, override, parseEventPagination(request)));
 }
 
 async function handleReportBatch(env, request, batch) {
   const { override, error } = parseReportOverride(request);
   if (error) return errorResponse(400, error);
-  const rows = await env.DB.prepare('SELECT * FROM messages WHERE batch = ? ORDER BY created_at ASC')
+  // Fix (Finding 2): combine queries and paginate. The previous form
+  // ran two queries per message (51 queries for a 25-message batch,
+  // over the free-plan 50-query limit). This form always runs three
+  // queries regardless of batch size: a count, one page of messages,
+  // and one combined events query for that page (via a subquery, so
+  // no per-token parameter list is built). Callers page through the
+  // batch with ?limit=&offset= (default limit 25).
+  const pagination = parseListPagination(request);
+  const eventPagination = parseEventPagination(request);
+  const countRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM messages WHERE batch = ?')
     .bind(batch)
+    .first();
+  const totalTokens = countRow ? countRow.n : 0;
+  const rows = await env.DB.prepare(
+    'SELECT * FROM messages WHERE batch = ? ORDER BY created_at ASC LIMIT ? OFFSET ?',
+  )
+    .bind(batch, pagination.limit, pagination.offset)
     .all();
+  const messages = rows.results || [];
+  const eventRows = await env.DB.prepare(
+    `SELECT e.token, e.observed_at, e.user_agent, e.country, e.signal, e.classification
+       FROM events e
+      WHERE e.token IN (SELECT token FROM messages WHERE batch = ? ORDER BY created_at ASC LIMIT ? OFFSET ?)
+      ORDER BY e.observed_at ASC, e.id ASC`,
+  )
+    .bind(batch, pagination.limit, pagination.offset)
+    .all();
+  const eventsByToken = new Map();
+  for (const e of eventRows.results || []) {
+    if (!eventsByToken.has(e.token)) eventsByToken.set(e.token, []);
+    eventsByToken.get(e.token).push(e);
+  }
   const reports = [];
-  for (const msg of rows.results || []) reports.push(await reportForToken(env, msg, override));
+  for (const msg of messages) {
+    reports.push(await reportForToken(env, msg, override, eventPagination, eventsByToken.get(msg.token) || []));
+  }
+  // Totals describe the returned page; batch_total_tokens gives the
+  // complete batch size so a page is never mistaken for the whole.
   const totals = { registered: 0, sent: 0, failed: 0, retrying: 0, superseded: 0, untracked: 0 };
   let withObserved = 0;
   for (const r of reports) {
@@ -758,10 +901,13 @@ async function handleReportBatch(env, request, batch) {
   return jsonResponse({
     batch,
     totals,
+    totals_scope: 'returned page',
+    batch_total_tokens: totalTokens,
+    pagination: paginationMeta(pagination, totalTokens),
     tokens_with_at_least_one_observed_request: withObserved,
     tokens_with_no_observed_request: reports.length - withObserved,
     tokens: reports,
-    note: 'Counts are of observed image requests per token, never open or read rates. ' + REPORT_NOTE,
+    note: 'Counts are of observed image requests per token, never open or read rates. Totals cover the returned page; use pagination to read the whole batch. ' + REPORT_NOTE,
   });
 }
 
@@ -770,15 +916,40 @@ async function handleReportRecipient(env, request) {
   if (!address) return errorResponse(400, 'Query parameter "address" is required');
   const { override, error } = parseReportOverride(request);
   if (error) return errorResponse(400, error);
-  const rows = await env.DB.prepare(
-    'SELECT * FROM messages WHERE recipient = ? ORDER BY created_at ASC',
-  )
+  // Same combined-query + pagination pattern as the batch report.
+  const pagination = parseListPagination(request);
+  const eventPagination = parseEventPagination(request);
+  const countRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM messages WHERE recipient = ?')
     .bind(address)
+    .first();
+  const totalTokens = countRow ? countRow.n : 0;
+  const rows = await env.DB.prepare(
+    'SELECT * FROM messages WHERE recipient = ? ORDER BY created_at ASC LIMIT ? OFFSET ?',
+  )
+    .bind(address, pagination.limit, pagination.offset)
     .all();
+  const messages = rows.results || [];
+  const eventRows = await env.DB.prepare(
+    `SELECT e.token, e.observed_at, e.user_agent, e.country, e.signal, e.classification
+       FROM events e
+      WHERE e.token IN (SELECT token FROM messages WHERE recipient = ? ORDER BY created_at ASC LIMIT ? OFFSET ?)
+      ORDER BY e.observed_at ASC, e.id ASC`,
+  )
+    .bind(address, pagination.limit, pagination.offset)
+    .all();
+  const eventsByToken = new Map();
+  for (const e of eventRows.results || []) {
+    if (!eventsByToken.has(e.token)) eventsByToken.set(e.token, []);
+    eventsByToken.get(e.token).push(e);
+  }
   const reports = [];
-  for (const msg of rows.results || []) reports.push(await reportForToken(env, msg, override));
+  for (const msg of messages) {
+    reports.push(await reportForToken(env, msg, override, eventPagination, eventsByToken.get(msg.token) || []));
+  }
   return jsonResponse({
     recipient: address,
+    total_tokens: totalTokens,
+    pagination: paginationMeta(pagination, totalTokens),
     tokens: reports,
     note: 'Activity is reported per message token for messages sent to this address. It does not claim the named person performed it. ' + REPORT_NOTE,
   });
@@ -972,28 +1143,32 @@ async function handleBatchSettings(request, env, batch) {
 // ---------------------------------------------------------------------------
 async function runExpiry(env) {
   const now = isoNow();
-  const expired = await env.DB.prepare('SELECT token FROM messages WHERE expires_at <= ?')
+  // Fix (Finding 1): use deletion subqueries with a single bound
+  // parameter instead of building an IN (?, ?, ...) list from every
+  // expired token. D1 allows at most 100 bound parameters per query,
+  // so the previous form failed whenever more than 100 tokens expired
+  // together and left all of them undeleted. Each statement below
+  // binds only the expiry timestamp, so it works for any number of
+  // expired tokens in two queries total.
+  const res = await env.DB.prepare(
+    'DELETE FROM events WHERE token IN (SELECT token FROM messages WHERE expires_at <= ?)',
+  )
     .bind(now)
-    .all();
-  const tokens = (expired.results || []).map((r) => r.token);
-  let eventsDeleted = 0;
-  if (tokens.length > 0) {
-    const placeholders = tokens.map(() => '?').join(',');
-    const res = await env.DB.prepare(`DELETE FROM events WHERE token IN (${placeholders})`)
-      .bind(...tokens)
-      .run();
-    eventsDeleted = res.meta ? res.meta.changes : 0;
-    const res2 = await env.DB.prepare(`DELETE FROM messages WHERE token IN (${placeholders})`)
-      .bind(...tokens)
-      .run();
-    // Only counts are logged — never whose records they were.
+    .run();
+  const eventsDeleted = res.meta ? res.meta.changes : 0;
+  const res2 = await env.DB.prepare('DELETE FROM messages WHERE expires_at <= ?')
+    .bind(now)
+    .run();
+  const tokensDeleted = res2.meta ? res2.meta.changes : 0;
+  // Only counts are logged — never whose records they were.
+  if (tokensDeleted > 0) {
     console.log(
-      `Expiry job: deleted ${res2.meta ? res2.meta.changes : 0} expired send records and ${eventsDeleted} observed-request events`,
+      `Expiry job: deleted ${tokensDeleted} expired send records and ${eventsDeleted} observed-request events`,
     );
   } else {
     console.log('Expiry job: no expired tokens');
   }
-  return { expired_tokens_deleted: tokens.length, events_deleted: eventsDeleted };
+  return { expired_tokens_deleted: tokensDeleted, events_deleted: eventsDeleted };
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,7 +1184,7 @@ export default {
     // Public pixel route.
     const pixelMatch = path.match(/^\/p\/([A-Za-z0-9._-]+)\.gif$/);
     if (pixelMatch && request.method === 'GET') {
-      return handlePixel(request, env, pixelMatch[1]);
+      return await handlePixel(request, env, pixelMatch[1]);
     }
 
     // Everything else below requires the API key.
@@ -1017,37 +1192,41 @@ export default {
       return errorResponse(401, 'Missing or invalid Authorization: Bearer token');
     }
 
+    // Fix (Finding 6): every handler call below is awaited inside
+    // this try block, so a rejected async handler is caught here
+    // and returned as a 500 instead of bypassing this error handling
+    // as an unhandled rejection.
     try {
       if (path === '/api/messages' && request.method === 'POST') {
-        return handleRegister(request, env);
+        return await handleRegister(request, env);
       }
       const markMatch = path.match(/^\/api\/messages\/([A-Za-z0-9._-]+)\/(sent|failed)$/);
       if (markMatch && request.method === 'POST') {
-        return handleMarkState(request, env, markMatch[1], markMatch[2]);
+        return await handleMarkState(request, env, markMatch[1], markMatch[2]);
       }
       const batchSettingsMatch = path.match(/^\/api\/batches\/(.+)\/settings$/);
       if (
         batchSettingsMatch &&
         (request.method === 'GET' || request.method === 'POST' || request.method === 'DELETE')
       ) {
-        return handleBatchSettings(request, env, decodeURIComponent(batchSettingsMatch[1]));
+        return await handleBatchSettings(request, env, decodeURIComponent(batchSettingsMatch[1]));
       }
       const tokenReport = path.match(/^\/api\/reports\/token\/([A-Za-z0-9._-]+)$/);
       if (tokenReport && request.method === 'GET') {
-        return handleReportToken(env, request, tokenReport[1]);
+        return await handleReportToken(env, request, tokenReport[1]);
       }
       const batchReport = path.match(/^\/api\/reports\/batch\/(.+)$/);
       if (batchReport && request.method === 'GET') {
-        return handleReportBatch(env, request, decodeURIComponent(batchReport[1]));
+        return await handleReportBatch(env, request, decodeURIComponent(batchReport[1]));
       }
       if (path === '/api/reports/recipient' && request.method === 'GET') {
-        return handleReportRecipient(env, request);
+        return await handleReportRecipient(env, request);
       }
       if (path === '/api/kill-switch' && (request.method === 'POST' || request.method === 'GET')) {
-        return handleKillSwitch(request, env);
+        return await handleKillSwitch(request, env);
       }
       if (path === '/api/settings' && (request.method === 'POST' || request.method === 'GET')) {
-        return handleSettings(request, env);
+        return await handleSettings(request, env);
       }
       return errorResponse(404, 'Unknown route');
     } catch (e) {

@@ -138,6 +138,18 @@ def cmd_register(args):
         print("ERROR: registration failed (%s): %s" % (status, resp), file=sys.stderr)
         return 1
 
+    # Fix (Finding 3, helper side): never build send-ready HTML for
+    # an already-sent message, even if an older Worker returned 200
+    # for it. The current Worker returns 409 for this case (handled
+    # above), but this guard keeps the helper safe on its own and
+    # preserves the original Gmail ID / sent time locally.
+    if resp.get("duplicate") and resp.get("state") == "sent":
+        print("ERROR: this message is already sent (Gmail message ID %s, sent at %s); "
+              "duplicate registration blocked — no tracked HTML was written and the "
+              "local record was left unchanged." % (resp.get("gmail_message_id"), resp.get("sent_at")),
+              file=sys.stderr)
+        return 1
+
     token = resp["token"]
     pixel_url = resp["pixel_url"]
 
@@ -173,6 +185,15 @@ def cmd_register(args):
     if existing is None:
         records.append(entry)
     else:
+        # Preserve Gmail ID and sent time from the existing local
+        # record — a duplicate registration must never overwrite
+        # them with empty values (Finding 3).
+        if existing.get("gmail_message_id"):
+            entry["gmail_message_id"] = existing["gmail_message_id"]
+        if existing.get("sent_at"):
+            entry["sent_at"] = existing["sent_at"]
+        if existing.get("state") == "sent":
+            entry["state"] = "sent"
         existing.update(entry)
     save_records(records)
 
@@ -215,6 +236,11 @@ def cmd_mark_sent(args):
         rec["gmail_message_id"] = args.gmail_message_id
         save_records(records)
     print("Marked sent: token %s, Gmail message ID %s" % (args.token, args.gmail_message_id))
+    if resp.get("idempotent"):
+        # Finding 4: repeating the confirmation with the same Gmail ID
+        # is accepted and changes nothing — the original sent time kept.
+        print("Already recorded with the same Gmail message ID — no change "
+              "(original sent time kept).")
     return 0
 
 
@@ -245,7 +271,7 @@ def cmd_mark_failed(args):
 
 
 def cmd_report(args):
-    path = "/api/reports/token/%s" % args.token
+    params = []
     # Report-time override (Section 4.6): both choices must be given
     # together; it changes only what this report shows, never the events.
     if args.include_same is not None or args.include_different is not None:
@@ -253,8 +279,23 @@ def cmd_report(args):
             print("ERROR: report-time override needs both --include-same/--exclude-same and "
                   "--include-different/--exclude-different", file=sys.stderr)
             return 1
-        path += "?include_same=%d&include_different=%d" % (
-            1 if args.include_same else 0, 1 if args.include_different else 0)
+        params.append("include_same=%d" % (1 if args.include_same else 0))
+        params.append("include_different=%d" % (1 if args.include_different else 0))
+    # Event-detail pagination (Finding 5): detail lists are paged, but
+    # the totals are always complete. Defaults match the API (limit 500).
+    if args.event_limit is not None:
+        if args.event_limit < 1 or args.event_limit > 1000:
+            print("ERROR: --event-limit must be between 1 and 1000", file=sys.stderr)
+            return 1
+        params.append("event_limit=%d" % args.event_limit)
+    if args.event_offset:
+        if args.event_offset < 0:
+            print("ERROR: --event-offset must be 0 or more", file=sys.stderr)
+            return 1
+        params.append("event_offset=%d" % args.event_offset)
+    path = "/api/reports/token/%s" % args.token
+    if params:
+        path += "?" + "&".join(params)
     status, resp = api_request(args.base_url, args.api_secret, "GET", path)
     if status is None:
         print("ERROR: " + resp["error"], file=sys.stderr)
@@ -275,18 +316,28 @@ def cmd_report(args):
     if resp["observed_request_count"] == 0:
         print("Observed image requests: none — report as 'no image request observed'.")
     else:
-        # Receipt events are what the setting surfaces as receipts;
-        # additional requests are logged in full but excluded from receipts.
+        # Included events are what the setting surfaces as included
+        # observed image requests; additional requests are logged in
+        # full but are not included in this report.
         receipt_events = resp.get("receipt_events", resp.get("events", []))
         additional = resp.get("additional_observed_requests", [])
         print("Observed image requests (logged in full): %d" % resp["observed_request_count"])
-        print("Read receipt events (%s mode): %d" % (setting.get("mode", "?"), resp.get("receipt_count", len(receipt_events))))
+        print("Included observed image requests (%s mode): %d" % (setting.get("mode", "?"), resp.get("receipt_count", len(receipt_events))))
+        print("Additional observed requests (not included in this report): %d" % resp.get("additional_observed_request_count", len(additional)))
         print("First observed at: %s | Most recent: %s" % (resp["first_observed_at"], resp["last_observed_at"]))
         for e in receipt_events:
-            print("  receipt - %s [%s, %s] %s" % (e["observed_at"], e["classification"], e.get("signal_relation", "?"), e.get("label", "")))
+            print("  included observed request - %s [%s, %s] %s" % (e["observed_at"], e["classification"], e.get("signal_relation", "?"), e.get("label", "")))
         for e in additional:
-            print("  additional observed request (excluded from receipt) - %s [%s, %s] %s" % (
+            print("  additional observed request (not included in this report) - %s [%s, %s] %s" % (
                 e["observed_at"], e["classification"], e.get("signal_relation", "?"), e.get("label", "")))
+        pagination = resp.get("events_pagination") or {}
+        if resp.get("events_truncated"):
+            print("Event details are paginated: showing %d of %d observed requests "
+                  "(offset %d, limit %d). Totals above cover all observed "
+                  "requests; use --event-offset/--event-limit to see the rest."
+                  % (pagination.get("returned", len(receipt_events) + len(additional)),
+                     pagination.get("total", resp["observed_request_count"]),
+                     pagination.get("offset", 0), pagination.get("limit", 0)))
     print("Note: observed requests are attributed to the message token, not to a")
     print("person, and are never proof that the email was opened or read. A")
     print("different signal is only a clue — it could be a second device, a")
@@ -434,15 +485,15 @@ def main():
     p.add_argument("--subject", required=True)
     g = p.add_mutually_exclusive_group()
     g.add_argument("--include-same", dest="include_same", action="store_true",
-                   help="Include same-signal repeats in this message's receipts")
+                   help="Include same-signal repeats in this message's included observed requests")
     g.add_argument("--exclude-same", dest="include_same", action="store_false",
-                   help="Exclude same-signal repeats from this message's receipts")
+                   help="Exclude same-signal repeats from this message's included observed requests")
     p.set_defaults(include_same=None)
     g = p.add_mutually_exclusive_group()
     g.add_argument("--include-different", dest="include_different", action="store_true",
-                   help="Include different-signal repeats in this message's receipts")
+                   help="Include different-signal repeats in this message's included observed requests")
     g.add_argument("--exclude-different", dest="include_different", action="store_false",
-                   help="Exclude different-signal repeats from this message's receipts")
+                   help="Exclude different-signal repeats from this message's included observed requests")
     p.set_defaults(include_different=None)
     # (Repeat-view choices, Section 4.6: omit a choice to let it fall back
     # to the batch setting, then the global default. Default when nothing
@@ -465,6 +516,10 @@ def main():
 
     p = sub.add_parser("report", help="Show observed requests for a token.")
     p.add_argument("--token", required=True)
+    p.add_argument("--event-limit", type=int, default=None,
+                   help="Event-detail page size, 1-1000 (default 500)")
+    p.add_argument("--event-offset", type=int, default=0,
+                   help="Event-detail page offset (default 0)")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--include-same", dest="include_same", action="store_true",
                    help="Report-time override: include same-signal repeats in this report")

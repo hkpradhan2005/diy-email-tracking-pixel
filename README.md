@@ -13,7 +13,7 @@ Reports say "image request observed at [time] for this message token" —
 never "opened" and never "read", because automatic loads happen and caching
 can hide repeat views.
 
-Design document: `~/workspace/your_files/diy-email-tracking-pixel/DIY_Email_Tracking_Pixel_v6.docx`
+Design document: `~/workspace/your_files/diy-email-tracking-pixel/DIY_Email_Tracking_Pixel_v7.docx`
 (confirmed defaults: `*.workers.dev` address, 90-day retention, primary
 Gmail account tested first, internal tests then a named pilot batch;
 repeat-view default: different-signal repeats only, Section 4.6).
@@ -28,6 +28,7 @@ email-tracking-pixel/
 ├── package.json            wrangler as a local dev dependency
 ├── scripts/
 │   ├── track_send.py       Muse-side helper: register / build HTML / mark sent|failed / report
+│   ├── node-router-test.mjs  Regression test: rejected handlers return 500 JSON (Finding 6)
 │   └── smoke-test.sh       End-to-end checks against a running Worker (local or deployed)
 ├── sent/                   Local send records (JSON) written by track_send.py
 └── TESTS.md                Section 5 test cases (T1–T16) as a checklist
@@ -94,7 +95,7 @@ email-tracking-pixel/
 
 ```sh
 npm install
-npx wrangler dev --local --port 8787
+npx wrangler dev --local --port 8787 --test-scheduled
 # in another terminal, apply the schema to the local D1:
 npx wrangler d1 execute email-tracking-pixel --local --file=./schema.sql
 # set secrets for the local dev server via a .dev.vars file (git-ignored):
@@ -104,8 +105,10 @@ npx wrangler d1 execute email-tracking-pixel --local --file=./schema.sql
 TRACKER_BASE_URL=http://localhost:8787 TRACKER_API_SECRET=<TRACKER_API_SECRET> bash scripts/smoke-test.sh
 ```
 
-To trigger the scheduled expiry job locally, run wrangler dev with
-`--test-scheduled` and request `http://localhost:8787/__scheduled`.
+The `--test-scheduled` flag enables `GET /__scheduled`, which triggers
+the daily expiry job locally. The smoke suite's check 20 uses it for
+the 105-token expiry run; without the flag that check is skipped, not
+failed.
 
 ## Sending flow (Muse-side, Gmail CLI — the helper never sends email)
 
@@ -136,6 +139,8 @@ python3 scripts/track_send.py mark-failed --token <token> --reason "Gmail rate l
 
 # 4. Check observed requests for a token:
 python3 scripts/track_send.py report --token <token>
+# Page through a long event list (default page: 500, max 1000):
+python3 scripts/track_send.py report --token <token> --event-limit 100 --event-offset 100
 ```
 
 Environment for the helper (or pass `--base-url` / `--api-secret` flags):
@@ -202,11 +207,14 @@ python3 scripts/track_send.py report --token <token> --include-same --include-di
 
 Report behaviour (`report` command, or `GET /api/reports/token/<token>`):
 
-- The **first** observed request is always the headline receipt.
-- Included repeats appear as receipt events with their signal relation
-  (`same` / `different`) and label; excluded repeats are listed
-  separately as **additional observed requests**, visible, not hidden,
-  and not counted as receipts.
+- The **first** observed request is always the headline included
+  request (the first entry of the API's `receipt_events` list — the
+  field name is a legacy label for "included observed requests", not a
+  read receipt).
+- Included repeats appear as entries in `receipt_events`, with their
+  signal relation (`same` / `different`) and label; excluded repeats
+  are listed separately as **additional observed requests**, visible,
+  not hidden, and not counted as included requests.
 - **Events are ALWAYS logged to D1 in full**, whatever the setting. The
   setting only changes what reports surface — never what is stored. A
   repeat that is automatic (proxy, privacy service, scanner) or
@@ -219,6 +227,51 @@ Report behaviour (`report` command, or `GET /api/reports/token/<token>`):
   A request routed through the same proxy may show the same signal
   despite a different device, and a cached repeat may record nothing at
   all. No report ever presents a total as "opened N times".
+
+## v7 review fixes (changed behaviour)
+
+The seven findings from the 1 Dec 2026 code review (design document
+Section 4.7) changed the following behaviour from v6:
+
+- **Expiry (Finding 1):** the daily job deletes expired tokens with
+  subqueries, not one bound parameter per token, so more than 100
+  tokens expiring together are all deleted in one run (verified with
+  105). Non-expired tokens are untouched.
+- **Batch and recipient reports (Finding 2):** each report now runs 3
+  combined queries (inside the 50-query free-plan limit even for a
+  25-message batch) and is paginated with `?limit=` / `?offset=`.
+  Totals are scoped to the returned page (`totals_scope: 'returned
+  page'`) and the complete batch size is reported as
+  `batch_total_tokens`.
+- **Duplicate registration after send (Finding 3):** registering a
+  message that is already sent returns 409 with the stored Gmail
+  message ID and sent time, and no new token or pixel URL. The helper
+  refuses to write tracked HTML for it and leaves the local record
+  unchanged, so a duplicate send cannot overwrite the original send
+  details.
+- **Idempotent mark-sent (Finding 4):** repeating a mark-sent with the
+  same Gmail message ID returns 200 with `idempotent: true` and the
+  original `sent_at` (safe to retry after a lost response). A
+  different Gmail ID is still rejected with 409 and the stored ID is
+  unchanged.
+- **Report event pagination (Finding 5):** token reports paginate
+  event details with `?event_limit=` (default 500, max 1000) and
+  `?event_offset=`. Totals (`observed_request_count`, `receipt_count`,
+  `additional_observed_request_count`) are always complete; the
+  response carries `events_pagination` and `events_truncated` so a
+  report can disclose that only a page of details is shown. The helper
+  exposes the same paging as `report --event-limit N --event-offset N`
+  and prints the truncation disclosure.
+- **Router awaits handlers (Finding 6):** every API handler is awaited
+  inside the router's try block, so a rejected handler returns a 500
+  JSON error instead of escaping as an unhandled promise rejection.
+  Regression test: `scripts/node-router-test.mjs`.
+- **Wording (Finding 7):** reports and helper output say "Included
+  observed image requests" and list events as "included observed
+  request - …" (additional ones as "additional observed request (not
+  included in this report) - …"). The API field names `receipt_events`
+  / `receipt_count` are unchanged (they mean "included observed
+  requests"), and no output calls anything a read receipt.
 
 Migration note: a D1 database created from the earlier two-mode schema
 (`repeat_mode` 'first-only'/'all' + `default_repeat_mode` setting) needs

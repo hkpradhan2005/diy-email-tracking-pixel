@@ -13,6 +13,9 @@ set -u
 BASE="${TRACKER_BASE_URL:-http://localhost:8787}"
 SECRET="${TRACKER_API_SECRET:-}"
 FAIL=0
+# Project root (this script lives in scripts/); used by the local-only
+# checks (20–22) to reach wrangler, the helper and the router test.
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 say()  { printf '%s\n' "$*"; }
 pass() { printf 'PASS: %s\n' "$*"; }
@@ -129,7 +132,7 @@ RESUMED=$(api GET "/api/reports/token/$TOKEN" | python3 -c "import sys,json;prin
 # 10. Batch + recipient reports work.
 api GET "/api/reports/batch/smoke-test" | grep -q "$TOKEN" \
   && pass "batch report lists the token" || fail "batch report lists the token"
-api GET "/api/reports/recipient?address=recipient@example.com" | grep -q "$TOKEN" \
+api GET "/api/reports/recipient?address=recipient@example.com&limit=100" | grep -q "$TOKEN" \
   && pass "recipient report lists the token" || fail "recipient report lists the token"
 
 # 11. Global default is the confirmed default: different-signal repeats
@@ -316,6 +319,130 @@ api POST /api/settings '{"default_include_repeat_same_signal":"yes"}' >/dev/null
 [ "$(code)" = "400" ] && pass "non-boolean global default is rejected (400)" || fail "non-boolean global default is rejected (400) (got $(code))"
 api POST /api/batches/smoke-test-repeat/settings '{}' >/dev/null
 [ "$(code)" = "400" ] && pass "batch setting with no choices is rejected (400)" || fail "batch setting with no choices is rejected (400) (got $(code))"
+
+# 19. Review fixes (v7): idempotent mark-sent, blocked duplicate
+#     registration after send, paginated reports with complete totals.
+# $TOKEN from check 4 was marked sent in check 8 with gid test-gmail-id-123.
+api POST "/api/messages/$TOKEN/sent" '{"gmail_message_id":"test-gmail-id-123"}' >/dev/null
+[ "$(code)" = "200" ] && pass "repeating mark-sent with same Gmail ID succeeds (idempotent)" || fail "repeating mark-sent with same Gmail ID succeeds (got $(code))"
+api POST "/api/messages/$TOKEN/sent" '{"gmail_message_id":"a-different-id"}' >/dev/null
+[ "$(code)" = "409" ] && pass "mark-sent with conflicting Gmail ID is rejected (409)" || fail "mark-sent with conflicting Gmail ID is rejected (409) (got $(code))"
+DUP_SENT=$(api POST /api/messages "{\"sending_account\":\"sender@example.com\",\"recipient\":\"recipient@example.com\",\"batch\":\"smoke-test\",\"message_ref\":\"$RUN_REF\"}")
+[ "$(code)" = "409" ] && printf '%s' "$DUP_SENT" | grep -q '"gmail_message_id":"test-gmail-id-123"' \
+  && pass "duplicate registration after send is blocked (409) and preserves Gmail ID" || fail "duplicate registration after send is blocked (409) and preserves Gmail ID (got $(code))"
+api GET "/api/reports/token/$TOKEN?event_limit=1" | python3 -c "
+import sys, json
+r = json.load(sys.stdin)
+ok = (r['events_pagination']['total'] == r['observed_request_count']
+      and len(r['events']) == 1 and r['events_truncated'] is True
+      and r['receipt_count'] >= len(r['receipt_events']))
+sys.exit(0 if ok else 1)" \
+  && pass "event pagination discloses truncation and totals stay complete" || fail "event pagination discloses truncation and totals stay complete"
+api GET "/api/reports/batch/smoke-test?limit=1&offset=0" | python3 -c "
+import sys, json
+r = json.load(sys.stdin)
+ok = (len(r['tokens']) == 1 and r['batch_total_tokens'] >= 1
+      and r['pagination']['total'] == r['batch_total_tokens'])
+sys.exit(0 if ok else 1)" \
+  && pass "batch report paginates (limit=1) and reports the complete batch total" || fail "batch report paginates (limit=1) and reports the complete batch total"
+
+# 20. Expiry deletes >100 expired tokens in one run (Finding 1).
+# Local-only: seeds 105 expired messages + 105 events directly in the
+# local D1 with wrangler, then triggers the scheduled job. Skipped (not
+# failed) when the Worker is remote, when wrangler is unavailable, or
+# when the dev server was started without --test-scheduled (then
+# /__scheduled is not available). A non-expired token (check 4's $TOKEN)
+# must survive the run untouched.
+d1_count() { # d1_count <sql> -> prints the single number, or empty on error
+  (cd "$PROJECT_DIR" && ./node_modules/.bin/wrangler d1 execute email-tracking-pixel --local --json --command "$1" 2>/dev/null) \
+    | python3 -c "import sys,json
+try:
+  d = json.load(sys.stdin)
+  print(d[0]['results'][0]['n'])
+except Exception:
+  pass" 2>/dev/null
+}
+if [[ "$BASE" == *localhost* || "$BASE" == *127.0.0.1* ]] && [ -x "$PROJECT_DIR/node_modules/.bin/wrangler" ]; then
+  python3 - <<'PYEOF' > /tmp/smoke-f1-seed.sql
+import datetime
+past = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).isoformat().replace('+00:00', 'Z')
+created = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)).isoformat().replace('+00:00', 'Z')
+# Clear any leftovers from an interrupted earlier run, then seed 105
+# expired messages with one event each (all expires_at in the past).
+print("DELETE FROM events WHERE token LIKE 'smoke-f1-%';")
+print("DELETE FROM messages WHERE token LIKE 'smoke-f1-%';")
+for i in range(105):
+    print("INSERT INTO messages (id, token, recipient, sending_account, batch, message_ref, idempotency_key, state, include_repeat_same_signal, include_repeat_different_signal, repeat_setting_level, expires_at, created_at) "
+          "VALUES ('smoke-f1-msg-%03d', 'smoke-f1-token-%03d.sig', 'recipient@example.com', 'sender@example.com', 'smoke-f1-expiry', 'smoke-f1-%03d', 'smoke-f1-key-%03d', 'sent', 0, 1, 'global', '%s', '%s');" % (i, i, i, i, past, created))
+    print("INSERT INTO events (token, observed_at, user_agent, country, signal, classification) "
+          "VALUES ('smoke-f1-token-%03d.sig', '%s', 'TestAgent/1.0', 'AU', 'sig%03d', 'unknown');" % (i, created, i))
+PYEOF
+  (cd "$PROJECT_DIR" && ./node_modules/.bin/wrangler d1 execute email-tracking-pixel --local --file=/tmp/smoke-f1-seed.sql >/dev/null 2>&1)
+  F1_BEFORE_M=$(d1_count "SELECT COUNT(*) AS n FROM messages WHERE token LIKE 'smoke-f1-%'")
+  F1_BEFORE_E=$(d1_count "SELECT COUNT(*) AS n FROM events WHERE token LIKE 'smoke-f1-%'")
+  if [ "$F1_BEFORE_M" = "105" ] && [ "$F1_BEFORE_E" = "105" ]; then
+    F1_TRIGGER=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/__scheduled")
+    if [ "$F1_TRIGGER" = "200" ]; then
+      sleep 1
+      F1_AFTER_M=$(d1_count "SELECT COUNT(*) AS n FROM messages WHERE token LIKE 'smoke-f1-%'")
+      F1_AFTER_E=$(d1_count "SELECT COUNT(*) AS n FROM events WHERE token LIKE 'smoke-f1-%'")
+      [ "$F1_AFTER_M" = "0" ] && [ "$F1_AFTER_E" = "0" ] \
+        && pass "expiry deletes all 105 expired tokens + 105 events in one run" \
+        || fail "expiry deletes all 105 expired tokens + 105 events in one run (left: $F1_AFTER_M messages, $F1_AFTER_E events)"
+      api GET "/api/reports/token/$TOKEN" >/dev/null
+      [ "$(code)" = "200" ] && pass "non-expired token survives the expiry run" || fail "non-expired token survives the expiry run (got $(code))"
+    else
+      say "SKIP: expiry 105-token check — /__scheduled returned $F1_TRIGGER (start wrangler dev with --test-scheduled)"
+    fi
+  else
+    fail "expiry seed failed (seeded $F1_BEFORE_M messages, $F1_BEFORE_E events, expected 105 each)"
+  fi
+else
+  say "SKIP: expiry 105-token check — local D1 / wrangler only"
+fi
+
+# 21. Router awaits async handlers (Finding 6): a rejected handler must
+# come back as a 500 JSON error, never escape as an unhandled rejection.
+# Code-level test, runs in plain Node against src/index.js — no server
+# or network needed, so it runs against local and remote Workers alike.
+if [ -f "$PROJECT_DIR/scripts/node-router-test.mjs" ]; then
+  if node "$PROJECT_DIR/scripts/node-router-test.mjs" >/tmp/smoke-router-test.txt 2>&1; then
+    pass "router catches rejected handlers as 500 JSON (node-router-test.mjs)"
+  else
+    fail "router catches rejected handlers as 500 JSON (node-router-test.mjs)"
+    cat /tmp/smoke-router-test.txt
+  fi
+else
+  fail "node-router-test.mjs is missing"
+fi
+
+# 22. Helper report wording + event pagination flags (Finding 7).
+# Uses the check-4 token ($TOKEN), which has 2+ observed requests.
+# The helper is read-only here (report only), so sent/records.json is
+# untouched.
+HELPER_OUT=$(TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" python3 "$PROJECT_DIR/scripts/track_send.py" report --token "$TOKEN" --event-limit 1 2>&1)
+HELPER_CODE=$?
+[ "$HELPER_CODE" = "0" ] && pass "helper report with --event-limit runs (exit 0)" || fail "helper report with --event-limit runs (exit 0, got $HELPER_CODE)"
+printf '%s' "$HELPER_OUT" | grep -q "Included observed image requests" \
+  && pass "helper report says 'Included observed image requests'" \
+  || fail "helper report says 'Included observed image requests'"
+printf '%s' "$HELPER_OUT" | grep -q "Event details are paginated" \
+  && pass "helper report discloses event pagination/truncation" \
+  || fail "helper report discloses event pagination/truncation"
+printf '%s' "$HELPER_OUT" | grep -qi "read receipt" \
+  && fail "helper report never says 'read receipt'" \
+  || pass "helper report never says 'read receipt'"
+printf '%s' "$HELPER_OUT" | grep -q "  receipt - " \
+  && fail "helper report never uses the old 'receipt -' event prefix" \
+  || pass "helper report never uses the old 'receipt -' event prefix"
+# --event-offset pages past the first event: the second page shows a
+# different event, and the totals still cover all observed requests
+# (same total line as the first page, whatever the count is).
+HELPER_PAGE2=$(TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" python3 "$PROJECT_DIR/scripts/track_send.py" report --token "$TOKEN" --event-limit 1 --event-offset 1 2>&1)
+HELPER_TOTAL=$(printf '%s' "$HELPER_OUT" | grep "Observed image requests (logged in full):")
+printf '%s' "$HELPER_PAGE2" | grep -qF "$HELPER_TOTAL" \
+  && pass "helper report --event-offset 1 still shows the complete total" \
+  || fail "helper report --event-offset 1 still shows the complete total"
 
 say "== Done: $([ "$FAIL" = 0 ] && echo ALL PASS || echo FAILURES PRESENT) =="
 exit "$FAIL"
