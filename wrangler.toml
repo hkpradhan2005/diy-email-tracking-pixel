@@ -12,7 +12,7 @@ binding = "DB"
 database_name = "email-tracking-pixel"
 # Replace with the real ID from `wrangler d1 create email-tracking-pixel`.
 # (Any UUID-shaped value works for local development with --local.)
-database_id = "<D1_DATABASE_ID>"
+database_id = "f60ef388-7c6a-4e8d-9088-f2137e8cc6e9"
 
 # Daily expiry job: deletes expired tokens' send records, recipient links
 # and observed-request events. Runs at 02:00 UTC.
