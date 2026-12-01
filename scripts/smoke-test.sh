@@ -855,5 +855,119 @@ else
   fail "node-atomicity-test.mjs is missing"
 fi
 
+# 26. v10 review fixes (T22, findings F-15/F-16).
+# F-15 (live Worker): re-registering a message whose local record is
+# sent_pending is refused before any HTML is written; a sent record is
+# refused the same way (via the Worker's 409); a plain registered
+# record still re-registers normally. The HTTP 500 / 409 mock cases
+# cannot be produced by the live Worker on demand, so they are covered
+# by scripts/helper-error-test.py (27 assertions) at the end of this
+# check instead.
+printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-26.html
+V10_PEND_REF="smoke-v10-pending-$(date +%s)"
+V10_PEND_FILE=/tmp/smoke-records-26-pending.json
+rm -f "$V10_PEND_FILE" /tmp/smoke-tracked-26-pending.html /tmp/smoke-tracked-26-pending-rereg.html
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V10_PEND_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "$V10_PEND_REF" \
+  --subject "Smoke v10 pending" --html-body-file /tmp/smoke-body-26.html \
+  --out-html /tmp/smoke-tracked-26-pending.html >/dev/null 2>&1
+V10_PEND_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/smoke-records-26-pending.json'))[0]['token'])")
+TRACKER_BASE_URL="http://127.0.0.1:9" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V10_PEND_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" mark-sent --token "$V10_PEND_TOKEN" --gmail-message-id smoke-v10-gmail-1 >/dev/null 2>&1
+V10_PEND_CODE=0
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V10_PEND_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "$V10_PEND_REF" \
+  --subject "Smoke v10 pending" --html-body-file /tmp/smoke-body-26.html \
+  --out-html /tmp/smoke-tracked-26-pending-rereg.html >/tmp/smoke-reg-26-pending-out.txt 2>&1 || V10_PEND_CODE=$?
+[ "$V10_PEND_CODE" != "0" ] && [ ! -f /tmp/smoke-tracked-26-pending-rereg.html ] \
+  && pass "helper re-register of a sent_pending record exits 1 and writes no tracked HTML" \
+  || fail "helper re-register of a sent_pending record exits 1 and writes no tracked HTML"
+python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-26-pending.json'))[0]
+ok = (r['state'] == 'sent_pending'
+      and r.get('gmail_message_id') == 'smoke-v10-gmail-1'
+      and r.get('confirmation_pending') is True
+      and r.get('pending_action') == 'sent')
+sys.exit(0 if ok else 1)" \
+  && pass "refused re-register leaves the sent_pending record unchanged (state, Gmail ID, markers)" \
+  || fail "refused re-register leaves the sent_pending record unchanged (state, Gmail ID, markers)"
+grep -q "reconcile the confirmation first" /tmp/smoke-reg-26-pending-out.txt \
+  && pass "refusal tells the user to reconcile the confirmation first" \
+  || fail "refusal tells the user to reconcile the confirmation first"
+# Sent record: register, mark sent for real, then re-register.
+V10_SENT_REF="smoke-v10-sent-$(date +%s)"
+V10_SENT_FILE=/tmp/smoke-records-26-sent.json
+rm -f "$V10_SENT_FILE" /tmp/smoke-tracked-26-sent.html /tmp/smoke-tracked-26-sent-rereg.html
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V10_SENT_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "$V10_SENT_REF" \
+  --subject "Smoke v10 sent" --html-body-file /tmp/smoke-body-26.html \
+  --out-html /tmp/smoke-tracked-26-sent.html >/dev/null 2>&1
+V10_SENT_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/smoke-records-26-sent.json'))[0]['token'])")
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V10_SENT_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" mark-sent --token "$V10_SENT_TOKEN" --gmail-message-id smoke-v10-gmail-2 >/dev/null 2>&1
+V10_SENT_CODE=0
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V10_SENT_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "$V10_SENT_REF" \
+  --subject "Smoke v10 sent" --html-body-file /tmp/smoke-body-26.html \
+  --out-html /tmp/smoke-tracked-26-sent-rereg.html >/dev/null 2>&1 || V10_SENT_CODE=$?
+[ "$V10_SENT_CODE" != "0" ] && [ ! -f /tmp/smoke-tracked-26-sent-rereg.html ] \
+  && pass "helper re-register of a sent record exits 1 and writes no tracked HTML" \
+  || fail "helper re-register of a sent record exits 1 and writes no tracked HTML"
+python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-26-sent.json'))[0]
+ok = (r['state'] == 'sent' and r.get('gmail_message_id') == 'smoke-v10-gmail-2')
+sys.exit(0 if ok else 1)" \
+  && pass "refused re-register leaves the sent record unchanged (state, Gmail ID)" \
+  || fail "refused re-register leaves the sent record unchanged (state, Gmail ID)"
+# Control: a plain registered record still re-registers normally.
+V10_REG_REF="smoke-v10-reg-$(date +%s)"
+V10_REG_FILE=/tmp/smoke-records-26-reg.json
+rm -f "$V10_REG_FILE" /tmp/smoke-tracked-26-reg.html /tmp/smoke-tracked-26-reg-rereg.html
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V10_REG_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "$V10_REG_REF" \
+  --subject "Smoke v10 registered" --html-body-file /tmp/smoke-body-26.html \
+  --out-html /tmp/smoke-tracked-26-reg.html >/dev/null 2>&1
+V10_REG_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/smoke-records-26-reg.json'))[0]['token'])")
+V10_REG_CODE=0
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$V10_REG_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "$V10_REG_REF" \
+  --subject "Smoke v10 registered" --html-body-file /tmp/smoke-body-26.html \
+  --out-html /tmp/smoke-tracked-26-reg-rereg.html >/dev/null 2>&1 || V10_REG_CODE=$?
+[ "$V10_REG_CODE" = "0" ] && [ -f /tmp/smoke-tracked-26-reg-rereg.html ] \
+  && pass "helper re-register of a plain registered record exits 0 and writes tracked HTML" \
+  || fail "helper re-register of a plain registered record exits 0 and writes tracked HTML"
+python3 -c "
+import json, sys
+rs = json.load(open('/tmp/smoke-records-26-reg.json'))
+ok = (len(rs) == 1 and rs[0]['token'] == '$V10_REG_TOKEN' and rs[0]['state'] == 'registered')
+sys.exit(0 if ok else 1)" \
+  && pass "re-registered record stays a single registered record with the same token" \
+  || fail "re-registered record stays a single registered record with the same token"
+# Mocked HTTP 500 / 409 cases (F-16) + mock F-15 cases: 27 assertions.
+if [ -f "$PROJECT_DIR/scripts/helper-error-test.py" ]; then
+  if python3 "$PROJECT_DIR/scripts/helper-error-test.py" >/tmp/smoke-helper-error-test.txt 2>&1; then
+    pass "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 27 assertions)"
+  else
+    fail "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 27 assertions)"
+    cat /tmp/smoke-helper-error-test.txt
+  fi
+else
+  fail "helper-error-test.py is missing"
+fi
+
 say "== Done: $([ "$FAIL" = 0 ] && echo ALL PASS || echo FAILURES PRESENT) =="
 exit "$FAIL"

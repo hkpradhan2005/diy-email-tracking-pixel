@@ -177,6 +177,14 @@ def record_confirmation_pending(token, outcome):
             existing["superseded_reason"] = outcome.get("superseded_reason")
         existing["confirmation_pending"] = True
         existing["pending_action"] = action
+        # v10 (F-16): when the confirmation failed with an HTTP error
+        # from the tracker (not just unreachable), keep the status and
+        # the tracker's error text with the pending markers so the
+        # failure is diagnosable from the local record alone.
+        if outcome.get("tracker_status") is not None:
+            existing["tracker_status"] = outcome["tracker_status"]
+        if outcome.get("tracker_error") is not None:
+            existing["tracker_error"] = outcome["tracker_error"]
         save_records(records)
         return existing
     entry = {
@@ -192,6 +200,10 @@ def record_confirmation_pending(token, outcome):
         "confirmation_pending": True,
         "pending_action": action,
     }
+    if outcome.get("tracker_status") is not None:
+        entry["tracker_status"] = outcome["tracker_status"]
+    if outcome.get("tracker_error") is not None:
+        entry["tracker_error"] = outcome["tracker_error"]
     if action == "sent":
         entry["state"] = "sent_pending"
         entry["gmail_message_id"] = outcome.get("gmail_message_id")
@@ -209,26 +221,33 @@ def record_confirmation_pending(token, outcome):
 
 def clear_pending_confirmation(rec):
     """Clear a record's confirmation-pending markers after the tracker
-    has confirmed the outcome (v9, Finding 2)."""
+    has confirmed the outcome (v9, Finding 2). Also clears the
+    tracker-error fields a v10 (F-16) failed confirmation stored."""
     rec.pop("confirmation_pending", None)
     rec.pop("pending_action", None)
     rec.pop("pending_state", None)
+    rec.pop("tracker_status", None)
+    rec.pop("tracker_error", None)
 
 
-def pending_confirmation(resp, token, outcome):
-    """Shared handling for a mark call the tracker could not be reached
-    for (review Finding 2, v9): print the error, preserve the outcome
+def pending_confirmation(resp, token, outcome, retry_hint="once the tracker is reachable"):
+    """Shared handling for a mark call whose outcome could not be
+    confirmed with the tracker (review Finding 2, v9; extended to HTTP
+    errors in v10, F-16): print the error, preserve the outcome
     locally with a confirmation-pending marker — never 'untracked'
     over an existing record — and return exit code 1 so callers still
-    notice the failure. Re-run the same command once the tracker is
-    reachable; a successful confirmation clears the pending marker."""
+    notice the failure. Re-run the same command to confirm once the
+    tracker is reachable (or responding normally, for an HTTP error);
+    a successful confirmation clears the pending markers. The
+    `retry_hint` only changes the wording of that instruction."""
     print("ERROR: " + resp["error"], file=sys.stderr)
     kept = record_confirmation_pending(token, outcome)
     if kept is None:
         existing = find_record(load_records(), token)
         print(
-            "Tracker unreachable; local record left unchanged (state %s). "
-            "No tracker state was changed." % (existing.get("state") if existing else "none"),
+            "Confirmation could not be recorded with the tracker; local "
+            "record left unchanged (state %s). No tracker state was changed."
+            % (existing.get("state") if existing else "none"),
             file=sys.stderr,
         )
     else:
@@ -241,10 +260,63 @@ def pending_confirmation(resp, token, outcome):
             detail = "supersede reason preserved"
         print(
             "Recorded locally in %s as %s with confirmation pending "
-            "(%s). Re-run the same command once the tracker is reachable."
-            % (RECORDS_FILE, kept["state"], detail),
+            "(%s). Re-run the same command %s."
+            % (RECORDS_FILE, kept["state"], detail, retry_hint),
             file=sys.stderr,
         )
+    return 1
+
+
+def tracker_error_text(resp):
+    """Error text from a tracker error body ({"error": ...}), for
+    storage on a pending record (v10, F-16). Falls back to the raw
+    body when it carries no error field."""
+    if isinstance(resp, dict):
+        return resp.get("error") or str(resp)
+    return str(resp)
+
+
+def mark_conflict(base_url, secret, token, resp, supplied):
+    """Handle a 409 from a mark call (v10, F-16). A 409 means the
+    tracker already holds an outcome for this token that conflicts
+    with the one just supplied — a different Gmail message ID, or a
+    state the requested move cannot come from. Never overwrite the
+    local record with the conflicting value: print the tracker error,
+    the tracker's stored record (state, Gmail message ID, sent at)
+    read back from a token report, and the local record's state and
+    Gmail ID, then return exit code 1 for manual reconciliation. The
+    409 body itself carries no stored Gmail ID, so the report read is
+    how the stored ID is learned; if that read also fails, the
+    conflict is still reported from the 409 alone."""
+    print("ERROR: tracker rejected the confirmation (%s)" % tracker_error_text(resp), file=sys.stderr)
+    status, report = api_request(base_url, secret, "GET", "/api/reports/token/%s" % token)
+    if status == 200 and isinstance(report, dict):
+        print(
+            "Tracker record for this token: state %s, Gmail message ID %s, sent at %s."
+            % (report.get("state"), report.get("gmail_message_id"), report.get("sent_at")),
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "Could not read the tracker record to compare (HTTP %s)."
+            % (status if status is not None else "unreachable"),
+            file=sys.stderr,
+        )
+    local = find_record(load_records(), token)
+    if local is not None:
+        print(
+            "Local record: state %s, Gmail message ID %s."
+            % (local.get("state"), local.get("gmail_message_id")),
+            file=sys.stderr,
+        )
+    if supplied:
+        print("Supplied %s was NOT recorded locally." % supplied, file=sys.stderr)
+    print(
+        "Local record left unchanged — reconcile manually (check which "
+        "Gmail message ID is the real send, then re-run the matching "
+        "mark command or correct the record).",
+        file=sys.stderr,
+    )
     return 1
 
 
@@ -326,6 +398,12 @@ def cmd_register(args):
         # v9 (Finding 1): the Worker blocks re-registration of sent
         # and superseded messages. No tracked HTML is written and the
         # local record is left unchanged.
+        # Note (v10, F-15): this branch cannot fire for a sent_pending
+        # local record — sent_pending means the Worker never received
+        # the confirmation, so the Worker still holds the record as
+        # "registered" and returns 200/duplicate, not 409. That case
+        # is caught by the local-state check below, once the token is
+        # known.
         if resp.get("state") == "sent":
             print("ERROR: this message is already sent (Gmail message ID %s, sent at %s); "
                   "duplicate registration blocked — no tracked HTML was written and the "
@@ -365,6 +443,38 @@ def cmd_register(args):
 
     token = resp["token"]
     pixel_url = resp["pixel_url"]
+
+    # v10 (F-15): the Worker can return 200/duplicate for a message
+    # whose send was already recorded locally as sent_pending — the
+    # Worker still holds it as "registered" because the confirmation
+    # never reached it, so neither the 409 branch nor the
+    # duplicate-state guard above fires. Re-registering would write
+    # fresh send-ready HTML for a message that was already sent. Check
+    # the LOCAL record before reading or writing any file: a local
+    # record in a terminal state (sent, superseded) or with an
+    # unconfirmed send (sent_pending) blocks registration. A plain
+    # "registered" record is fine — the message was never sent, so
+    # re-registration is the normal duplicate path. The local record
+    # and any existing output file are left untouched.
+    local_existing = find_record(load_records(), token)
+    if local_existing is not None and local_existing.get("state") in ("sent_pending", "sent", "superseded"):
+        state = local_existing.get("state")
+        gmail_id = local_existing.get("gmail_message_id")
+        if state == "sent_pending":
+            print("ERROR: this message was already sent locally (state sent_pending%s); "
+                  "reconcile the confirmation first — re-run mark-sent (or mark-failed / "
+                  "supersede) once the tracker is reachable — and do not register again. "
+                  "No tracked HTML was written and the local record was left unchanged."
+                  % (", Gmail message ID %s" % gmail_id if gmail_id else ""), file=sys.stderr)
+        elif state == "sent":
+            print("ERROR: this message is already sent locally (Gmail message ID %s); "
+                  "duplicate registration blocked — no tracked HTML was written and the "
+                  "local record was left unchanged." % gmail_id, file=sys.stderr)
+        else:
+            print("ERROR: this message is superseded locally; duplicate registration "
+                  "blocked — no tracked HTML was written and the local record was left "
+                  "unchanged.", file=sys.stderr)
+        return 1
 
     with open(args.html_body_file, "r", encoding="utf-8") as f:
         html = f.read()
@@ -407,20 +517,11 @@ def cmd_register(args):
             entry["sent_at"] = existing["sent_at"]
         if existing.get("state") == "sent":
             entry["state"] = "sent"
-        # v9 (Finding 2): a re-registration must not clobber an
-        # unconfirmed send. Keep the sent_pending state and the
-        # pending-confirmation markers so the outcome is still
-        # recoverable from the local record.
-        if existing.get("state") == "sent_pending":
-            entry["state"] = "sent_pending"
-            entry["confirmation_pending"] = True
-            entry["pending_action"] = existing.get("pending_action", "sent")
-            if existing.get("failure_reason"):
-                entry["failure_reason"] = existing["failure_reason"]
-            if existing.get("pending_state"):
-                entry["pending_state"] = existing["pending_state"]
-            if existing.get("superseded_reason"):
-                entry["superseded_reason"] = existing["superseded_reason"]
+        # v10 (F-15): a sent_pending record never reaches this merge —
+        # registration is refused above, before any HTML is written,
+        # so there is no re-registration branch to preserve here. The
+        # refusal keeps the sent_pending state and its pending markers
+        # exactly as they were.
         existing.update(entry)
     save_records(records)
 
@@ -460,9 +561,26 @@ def cmd_mark_sent(args):
             args.token,
             {"action": "sent", "gmail_message_id": args.gmail_message_id},
         )
+    if status == 409:
+        # v10 (F-16): the tracker already holds a different Gmail ID
+        # for this token. Do not overwrite the local record — report
+        # the conflict and the stored ID for manual reconciliation.
+        return mark_conflict(
+            args.base_url, args.api_secret, args.token, resp,
+            "Gmail message ID %s" % args.gmail_message_id,
+        )
     if status != 200:
-        print("ERROR: mark-sent failed (%s): %s" % (status, resp), file=sys.stderr)
-        return 1
+        # v10 (F-16): an HTTP error from the tracker (e.g. 500) must
+        # preserve the outcome locally exactly as an unreachable
+        # tracker does, with the HTTP status and the tracker's error
+        # text recorded alongside the pending markers.
+        return pending_confirmation(
+            {"error": "tracker returned HTTP %s: %s" % (status, tracker_error_text(resp))},
+            args.token,
+            {"action": "sent", "gmail_message_id": args.gmail_message_id,
+             "tracker_status": status, "tracker_error": tracker_error_text(resp)},
+            retry_hint="once the tracker is responding normally",
+        )
     records = load_records()
     rec = find_record(records, args.token)
     if rec is not None:
@@ -503,9 +621,31 @@ def cmd_mark_failed(args):
                 "retrying": args.retrying,
             },
         )
+    if status == 409:
+        # v10 (F-16): the tracker already holds a conflicting outcome
+        # (e.g. the record is already sent). Do not overwrite the
+        # local record — report the conflict for manual reconciliation.
+        return mark_conflict(
+            args.base_url, args.api_secret, args.token, resp,
+            "failure reason %r" % args.reason,
+        )
     if status != 200:
-        print("ERROR: mark-failed failed (%s): %s" % (status, resp), file=sys.stderr)
-        return 1
+        # v10 (F-16): an HTTP error from the tracker (e.g. 500) must
+        # preserve the outcome locally exactly as an unreachable
+        # tracker does, with the HTTP status and the tracker's error
+        # text recorded alongside the pending markers.
+        return pending_confirmation(
+            {"error": "tracker returned HTTP %s: %s" % (status, tracker_error_text(resp))},
+            args.token,
+            {
+                "action": "failed",
+                "failure_reason": args.reason,
+                "retrying": args.retrying,
+                "tracker_status": status,
+                "tracker_error": tracker_error_text(resp),
+            },
+            retry_hint="once the tracker is responding normally",
+        )
     records = load_records()
     rec = find_record(records, args.token)
     if rec is not None:
@@ -542,9 +682,27 @@ def cmd_supersede(args):
             args.token,
             {"action": "superseded", "superseded_reason": args.reason},
         )
+    if status == 409:
+        # v10 (F-16): the tracker already holds a conflicting outcome
+        # (e.g. the record is already sent or superseded). Do not
+        # overwrite the local record — report the conflict for manual
+        # reconciliation.
+        return mark_conflict(
+            args.base_url, args.api_secret, args.token, resp,
+            "supersede reason %r" % args.reason if args.reason else None,
+        )
     if status != 200:
-        print("ERROR: supersede failed (%s): %s" % (status, resp), file=sys.stderr)
-        return 1
+        # v10 (F-16): an HTTP error from the tracker (e.g. 500) must
+        # preserve the outcome locally exactly as an unreachable
+        # tracker does, with the HTTP status and the tracker's error
+        # text recorded alongside the pending markers.
+        return pending_confirmation(
+            {"error": "tracker returned HTTP %s: %s" % (status, tracker_error_text(resp))},
+            args.token,
+            {"action": "superseded", "superseded_reason": args.reason,
+             "tracker_status": status, "tracker_error": tracker_error_text(resp)},
+            retry_hint="once the tracker is responding normally",
+        )
     records = load_records()
     rec = find_record(records, args.token)
     if rec is not None:

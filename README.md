@@ -30,9 +30,10 @@ email-tracking-pixel/
 │   ├── track_send.py       Muse-side helper: register / build HTML / mark sent|failed / report
 │   ├── node-router-test.mjs  Regression test: rejected handlers return 500 JSON (Finding 6)
 │   ├── node-atomicity-test.mjs  Node tests: atomic mark-sent + concurrent duplicate registration (v9, T21)
+│   ├── helper-error-test.py  Python tests: helper on mocked HTTP 500 / 409 + F-15 refusal (v10, T22)
 │   └── smoke-test.sh       End-to-end checks against a running Worker (local or deployed)
 ├── sent/                   Local send records (JSON) written by track_send.py
-└── TESTS.md                Section 5 test cases (T1–T21) as a checklist
+└── TESTS.md                Section 5 test cases (T1–T22) as a checklist
 ```
 
 ## Prerequisites
@@ -111,7 +112,7 @@ the daily expiry job locally. The smoke suite's check 20 uses it for
 the 105-token expiry run; without the flag that check is skipped, not
 failed.
 
-The full suite has 95 checks (numbered 0–25) and prints `ALL PASS`
+The full suite has 103 checks (numbered 0–26) and prints `ALL PASS`
 when every check passes; run it twice in a row after any change, as a
 single passing run can hide order-dependent state.
 
@@ -363,6 +364,10 @@ and `TESTS.md` T21.
    state — this is a local `records.json` representation only. With no
    local record, a send creates a `sent_pending` record (a failed
    attempt creates `failed`, a supersede creates `superseded`).
+   > v10 change (T22): the same preservation now applies when the
+   > tracker answers with an HTTP error (e.g. 500) instead of being
+   > unreachable, and the record also stores `tracker_status` and
+   > `tracker_error`; see the v10 section below.
 3. **Atomic send-state updates (Worker).** `handleMarkState` now
    updates with a single conditional `UPDATE ... WHERE token = ? AND
    state IN (...)` per target state (sent: registered/retrying;
@@ -404,6 +409,55 @@ and `TESTS.md` T21.
    recipient events subquery) now order by `created_at ASC, id ASC`.
    Event queries already ordered by `observed_at ASC, id ASC` and are
    unchanged.
+
+## v10 review fixes — findings F-15/F-16 (T22)
+
+Owner independent review of the v9 code (register r1.0) found two
+further genuine issues, both in the helper; both are fixed in the code
+and covered by `scripts/smoke-test.sh` check 26 and `TESTS.md` T22.
+
+1. **Re-registration of a sent_pending record blocked (helper).**
+   `track_send.py register` now checks the LOCAL record for the token
+   the Worker returned, before reading the HTML body file or writing
+   any output file. A local record in state `sent_pending`, `sent` or
+   `superseded` blocks registration (exit 1, no tracked HTML written,
+   local record and any existing output file untouched). The refusal
+   names the local state and the Gmail message ID if known, and tells
+   the user to reconcile the confirmation first — re-run mark-sent /
+   mark-failed / supersede once the tracker is reachable — and not to
+   register again. A plain `registered` local record still
+   re-registers normally. This was needed because the Worker's 409
+   branch cannot fire for a sent_pending record: the Worker still
+   holds it as `registered` (the confirmation never reached it), so it
+   returns 200/duplicate with state `registered` and the earlier
+   duplicate-state guard does not fire.
+2. **Send outcome preserved on HTTP errors from the tracker (helper).**
+   A mark-sent / mark-failed / supersede call that gets a non-200 HTTP
+   status from the tracker (e.g. 500) now preserves the outcome
+   locally exactly as an unreachable tracker does: the send becomes
+   local state `sent_pending` with the Gmail message ID, a failed
+   attempt keeps the confirmed state with the failure reason and
+   `pending_state`, a supersede keeps the confirmed state with the
+   reason — all with `confirmation_pending: true` and `pending_action`,
+   plus two new fields, `tracker_status` (the HTTP status, e.g. 500)
+   and `tracker_error` (the tracker's error text, e.g. "Internal
+   error"), so the failure is diagnosable from the local record alone.
+   Re-running the same command once the tracker is responding normally
+   confirms the outcome and clears all pending markers, including the
+   two tracker-error fields. A record already `sent`, `superseded` or
+   `sent_pending` is left unchanged by a failed confirmation, as
+   before. A **409 conflict** is handled distinctly: it means the
+   tracker already holds a different outcome for the token (a
+   different Gmail ID, or a state the move cannot come from), so the
+   helper does NOT overwrite the local record — it prints the tracker
+   error, the tracker's stored record (state, Gmail message ID, sent
+   at) read back from a token report (the 409 body itself carries no
+   stored Gmail ID), and the local record's state and Gmail ID, and
+   exits 1 for manual reconciliation. The exit-code contract is
+   unchanged: 1 on failure, 0 on success. The HTTP 500 / 409 cases
+   cannot be produced by the live Worker on demand, so they are
+   covered by a mock-tracker test, `scripts/helper-error-test.py`
+   (27 assertions, stdlib only), run as part of smoke check 26.
 
 ## Kill switch
 

@@ -1,4 +1,4 @@
-# Section 5 Test Cases (T1–T21) — Checklist
+# Section 5 Test Cases (T1–T22) — Checklist
 
 Source: design document Section 5.1 (`DIY_Email_Tracking_Pixel_v9.docx`).
 All testing uses the owner's own email addresses only — no customer or
@@ -14,7 +14,7 @@ outreach contact is ever a test recipient.
 
 ## Acceptance rules (Section 5.2)
 
-- T1, T4, T7, T10, T12, T13, T14, T15, T17, T18, T19, T20, T21 must pass exactly as described. Any
+- T1, T4, T7, T10, T12, T13, T14, T15, T17, T18, T19, T20, T21, T22 must pass exactly as described. Any
   failure stops the pilot until it is fixed and retested.
 - T2, T3, T5, T6, T8, T11 and T16 are characterisation tests: they pass by
   documenting what actually happens (caching, automatic requests, forwarded
@@ -23,7 +23,7 @@ outreach contact is ever a test recipient.
   that is really the design working as documented (e.g. a repeat view
   recording nothing, or an unopened email recording an automatic request) is
   a pass, plus a required note in the reporting guidance.
-- T17, T18, T19, T20 and T21 are code-level review fixes (v7/v8/v9); they are in
+- T17, T18, T19, T20, T21 and T22 are code-level review fixes (v7/v8/v9/v10); they are in
   the must-pass list above.
 
 ## Checklist
@@ -84,3 +84,9 @@ outreach contact is ever a test recipient.
 | # | Test | When | Expected result | Status |
 |---|------|------|-----------------|--------|
 | T21 | Review fixes (Section 4.9, findings 1–7, 1 Dec 2026): block re-registration of superseded messages; preserve Gmail send details when tracker confirmation fails; atomic send-state updates; SQL pagination for events with complete totals; concurrent duplicate registrations; reject page sizes of zero; stable pagination order | Before deployment (code-level) | (1) Re-registering a superseded message returns 409 with token/state/superseded details, and the helper refuses to write tracked HTML for it. (2) Helper mark-sent / mark-failed / supersede against an unreachable tracker exits 1 and preserves the outcome locally — a send becomes local state `sent_pending` with the Gmail message ID, `confirmation_pending: true` and `pending_action: "sent"`; a failed attempt keeps the confirmed state and stores the failure reason, `pending_state` and the pending markers; a supersede keeps the confirmed state and stores the reason and the pending markers. A record already `sent`, `superseded` or `sent_pending` is left unchanged. Re-running the same command once the tracker is reachable confirms the outcome and clears the pending markers. The Worker has no pending state — this is a local `records.json` representation only. (3) Two concurrent mark-sent calls with different Gmail IDs: exactly one applies; the loser gets 409 and the first Gmail ID is preserved; with the same Gmail ID the loser gets the idempotent 200. Sequential behaviour is unchanged (mark-sent from registered/retrying → 200; repeat with the same ID → idempotent 200; conflicting ID → 409; supersede of a sent record → 409). (4) Event detail pages are served by SQL LIMIT/OFFSET (token, batch and recipient reports) with totals from separate COUNT/GROUP BY queries: a 5-event token paged at limit 2 returns relations first/same, different/same, same in order, with observed_request_count and receipt_count 5 on every page. Each event's `signal_relation` is stored at insert time in a new `events.signal_relation` column (schema.sql carries the migration note for existing databases; pre-v9 rows have NULL and are reported as `unknown`). (5) A duplicate registration whose INSERT violates the UNIQUE key on `idempotency_key` returns the existing record (200, or 409 if already sent/superseded) instead of 500. (6) `limit=0` / `event_limit=0` fall back to the defaults (25 messages / 500 events); `offset=0` is unaffected. (7) All four message-selection queries order by `created_at ASC, id ASC`; batch paging over 5 messages with identical `created_at` returns the same complete order on two runs. Covered by `scripts/smoke-test.sh` check 24 (17 checks) and check 25 (`scripts/node-atomicity-test.mjs`, 16 assertions) | ☐ |
+
+## v10 review fixes (T22)
+
+| # | Test | When | Expected result | Status |
+|---|------|------|-----------------|--------|
+| T22 | Review fixes (Section 4.10, findings F-15/F-16, 2 Dec 2026): block re-registration of a message whose local record is sent_pending; preserve the send outcome when a mark confirmation gets an HTTP error from the tracker; handle a 409 conflict without overwriting the local record | Before deployment (code-level) | (F-15) Helper `register` checks the LOCAL record for the returned token before reading or writing any file: a local record in state `sent_pending`, `sent` or `superseded` blocks registration (exit 1, no output HTML written, local record unchanged, and the refusal names the local state and Gmail ID and tells the user to reconcile the confirmation first — re-run mark-sent / mark-failed / supersede once the tracker is reachable — and not to register again). A plain `registered` local record still re-registers normally (exit 0, HTML written, same token, one record). The Worker's 409 branch cannot fire for a sent_pending record (the Worker still holds it as registered, so it returns 200/duplicate), which is why the local check is the guard that catches it. (F-16) Helper mark-sent / mark-failed / supersede against a tracker returning HTTP 500 exit 1 and preserve the outcome locally with confirmation-pending markers plus `tracker_status` (500) and `tracker_error` ("Internal error"): a send becomes local state `sent_pending` with the Gmail message ID; a failed attempt keeps the confirmed state and stores the failure reason, `pending_state` and the markers; a supersede keeps the confirmed state and stores the reason and the markers. Re-running the same command once the tracker is responding normally confirms the outcome and clears all pending markers including `tracker_status` / `tracker_error`. A 409 conflict exits 1, leaves the local record untouched (no Gmail ID or markers overwritten), and reports the conflict and the tracker's stored Gmail ID — read back from a token report, because the 409 body itself carries none — for manual reconciliation. The exit-code contract is unchanged: 1 on failure, 0 on success. Covered by `scripts/smoke-test.sh` check 26 (8 checks: live-Worker F-15 refusal + control, and `scripts/helper-error-test.py`, 27 assertions with a mock tracker server) | ☐ |

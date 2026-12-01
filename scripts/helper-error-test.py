@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Helper-level tests for the v10 review fixes (TESTS.md T22, F-15/F-16).
+
+Runs in plain Python (no wrangler, no network, no D1): a mock tracker
+HTTP server on 127.0.0.1 answers register / mark / report calls with
+scripted statuses, so the helper's behaviour on an HTTP 500 and on a
+409 conflict — which the live Worker cannot be made to return on
+demand — can be exercised. The helper is invoked as a subprocess with
+TRACKER_BASE_URL pointing at the mock and TRACKER_RECORDS_FILE
+pointing at a throwaway records file, so the real sent/records.json
+is untouched.
+
+Covered:
+  F-15 — re-registering a message whose local record is sent_pending
+         (or sent) must exit 1 and write no tracked HTML; re-registering
+         a plain registered record must still work.
+  F-16 — a mark call that gets an HTTP 500 from the tracker must
+         preserve the outcome locally with confirmation-pending markers
+         plus tracker_status / tracker_error, and a later re-run against
+         a healthy tracker must confirm it and clear all markers.
+         A 409 conflict must leave the local record untouched and
+         report the tracker's stored Gmail ID (read back from a token
+         report — the 409 body itself carries none).
+
+Usage:
+  python3 scripts/helper-error-test.py
+Exit code 0 = pass, 1 = fail.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HELPER = os.path.join(HERE, "track_send.py")
+BASE_DIR = os.path.dirname(HERE)
+
+failures = 0
+checks = 0
+
+
+def check(name, ok, detail=""):
+    global failures, checks
+    checks += 1
+    if ok:
+        print("PASS: %s" % name)
+    else:
+        print("FAIL: %s%s" % (name, (" (%s)" % detail) if detail else ""))
+        failures += 1
+
+
+# --- Mock tracker -------------------------------------------------------
+# Scripted responses, mutated between scenarios. The mock ignores
+# Authorization and the idempotency key: register always returns the
+# same token, which is exactly the duplicate return the F-15 scenarios
+# need (the Worker still holds the record as "registered", so it
+# returns 200/duplicate, not 409).
+
+MOCK = {
+    "register_status": 200,
+    "register_body": None,  # set once the server port is known
+    "mark_status": 200,
+    "mark_body": {"token": "mock-token-f16", "state": "sent", "gmail_message_id": "mock-gmail-f16"},
+    "report_status": 200,
+    "report_body": {
+        "token": "mock-token-f16",
+        "state": "sent",
+        "gmail_message_id": "tracker-stored-gmail-1",
+        "sent_at": "2026-12-01T00:00:00.000Z",
+    },
+}
+
+
+class MockHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):  # keep the test output clean
+        pass
+
+    def _json(self, status, body):
+        data = json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        if self.path == "/api/messages":
+            self._json(MOCK["register_status"], MOCK["register_body"])
+        elif self.path.startswith("/api/messages/"):
+            self._json(MOCK["mark_status"], MOCK["mark_body"])
+        else:
+            self._json(404, {"error": "not found"})
+
+    def do_GET(self):
+        if self.path.startswith("/api/reports/token/"):
+            self._json(MOCK["report_status"], MOCK["report_body"])
+        else:
+            self._json(404, {"error": "not found"})
+
+
+def run_helper(base_url, records_file, argv):
+    """Run track_send.py as a subprocess; return (exit_code, combined output)."""
+    env = dict(os.environ)
+    env["TRACKER_BASE_URL"] = base_url
+    env["TRACKER_API_SECRET"] = "test-secret"
+    env["TRACKER_RECORDS_FILE"] = records_file
+    proc = subprocess.run(
+        [sys.executable, HELPER] + argv,
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def seed_records(path, records):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2)
+
+
+def load_records(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def base_record(token, state, **extra):
+    rec = {
+        "token": token,
+        "pixel_url": "http://127.0.0.1/mock/p/mock-token.gif",
+        "recipient": "recipient@example.com",
+        "subject": "Mock test",
+        "sending_account": "sender@example.com",
+        "batch": "mock-test",
+        "message_ref": "mock-ref",
+        "state": state,
+        "repeat_setting": None,
+        "duplicate_registration": False,
+        "expires_at": "2027-03-01T00:00:00.000Z",
+        "gmail_message_id": None,
+        "sent_at": None,
+    }
+    rec.update(extra)
+    return rec
+
+
+def main():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+    port = server.server_address[1]
+    base_url = "http://127.0.0.1:%d" % port
+    MOCK["register_body"] = {
+        "token": "mock-token-f15",
+        "pixel_url": "%s/p/mock-token-f15.gif" % base_url,
+        "duplicate": True,
+        "state": "registered",
+        "repeat_setting": {
+            "mode": "different-signal-only", "level": "global",
+            "include_same_signal": False, "include_different_signal": True,
+        },
+        "expires_at": "2027-03-01T00:00:00.000Z",
+    }
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        run_scenarios(base_url)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    print("helper-error-test: %d/%d PASS" % (checks - failures, checks))
+    if failures:
+        print("FAILURES: %d" % failures)
+        return 1
+    print("ALL PASS")
+    return 0
+
+
+def run_scenarios(base_url):
+    tmp = tempfile.mkdtemp(prefix="helper-error-test-")
+    body_file = os.path.join(tmp, "body.html")
+    with open(body_file, "w", encoding="utf-8") as f:
+        f.write("<html><body><p>hi</p></body></html>")
+
+    def register(records_file, out_html, message_ref="mock-f15"):
+        return run_helper(base_url, records_file, [
+            "register",
+            "--recipient", "recipient@example.com",
+            "--account", "sender@example.com",
+            "--batch", "mock-test",
+            "--message-ref", message_ref,
+            "--subject", "Mock test",
+            "--html-body-file", body_file,
+            "--out-html", out_html,
+        ])
+
+    # --- F-15: re-register with a local sent_pending record -----------
+    f15_pending = os.path.join(tmp, "records-f15-pending.json")
+    seed_records(f15_pending, [base_record(
+        "mock-token-f15", "sent_pending",
+        gmail_message_id="mock-gmail-f15",
+        confirmation_pending=True, pending_action="sent",
+    )])
+    out_pending = os.path.join(tmp, "tracked-f15-pending.html")
+    code, out = register(f15_pending, out_pending)
+    check("F-15: re-register of a sent_pending record exits 1", code == 1, "exit %d" % code)
+    check("F-15: no tracked HTML is written for a sent_pending record",
+          not os.path.exists(out_pending))
+    rec = load_records(f15_pending)[0]
+    check("F-15: sent_pending record is unchanged (state, Gmail ID, markers)",
+          rec["state"] == "sent_pending"
+          and rec.get("gmail_message_id") == "mock-gmail-f15"
+          and rec.get("confirmation_pending") is True
+          and rec.get("pending_action") == "sent",
+          json.dumps(rec))
+    check("F-15: refusal tells the user to reconcile the confirmation first",
+          "reconcile the confirmation first" in out and "do not register again" in out)
+
+    # --- F-15: re-register with a local sent record --------------------
+    f15_sent = os.path.join(tmp, "records-f15-sent.json")
+    seed_records(f15_sent, [base_record(
+        "mock-token-f15", "sent",
+        gmail_message_id="mock-gmail-sent", sent_at="2026-12-01T00:00:00.000Z",
+    )])
+    out_sent = os.path.join(tmp, "tracked-f15-sent.html")
+    code, out = register(f15_sent, out_sent)
+    check("F-15: re-register of a sent record exits 1", code == 1, "exit %d" % code)
+    check("F-15: no tracked HTML is written for a sent record",
+          not os.path.exists(out_sent))
+    rec = load_records(f15_sent)[0]
+    check("F-15: sent record is unchanged (state, Gmail ID)",
+          rec["state"] == "sent" and rec.get("gmail_message_id") == "mock-gmail-sent",
+          json.dumps(rec))
+
+    # --- F-15 control: plain registered record still re-registers -----
+    f15_reg = os.path.join(tmp, "records-f15-registered.json")
+    seed_records(f15_reg, [base_record("mock-token-f15", "registered")])
+    out_reg = os.path.join(tmp, "tracked-f15-registered.html")
+    code, out = register(f15_reg, out_reg)
+    check("F-15 control: re-register of a plain registered record exits 0",
+          code == 0, "exit %d: %s" % (code, out))
+    check("F-15 control: tracked HTML is written for a registered record",
+          os.path.exists(out_reg)
+          and "mock-token-f15.gif" in open(out_reg, encoding="utf-8").read())
+    recs = load_records(f15_reg)
+    check("F-15 control: local record stays registered with the same token",
+          len(recs) == 1 and recs[0]["token"] == "mock-token-f15"
+          and recs[0]["state"] == "registered",
+          json.dumps(recs))
+
+    # --- F-16: mark-sent with HTTP 500 --------------------------------
+    MOCK["mark_status"] = 500
+    MOCK["mark_body"] = {"error": "Internal error"}
+    f16_sent = os.path.join(tmp, "records-f16-sent.json")
+    seed_records(f16_sent, [base_record("mock-token-f16", "registered")])
+    code, out = run_helper(base_url, f16_sent, [
+        "mark-sent", "--token", "mock-token-f16", "--gmail-message-id", "mock-gmail-f16",
+    ])
+    check("F-16: mark-sent with HTTP 500 exits 1", code == 1, "exit %d" % code)
+    rec = load_records(f16_sent)[0]
+    check("F-16: HTTP 500 mark-sent preserves the Gmail ID as sent_pending with markers + tracker error",
+          rec["state"] == "sent_pending"
+          and rec.get("gmail_message_id") == "mock-gmail-f16"
+          and rec.get("confirmation_pending") is True
+          and rec.get("pending_action") == "sent"
+          and rec.get("tracker_status") == 500
+          and rec.get("tracker_error") == "Internal error",
+          json.dumps(rec))
+    # Re-run once the tracker is healthy: confirms and clears markers.
+    MOCK["mark_status"] = 200
+    MOCK["mark_body"] = {"token": "mock-token-f16", "state": "sent", "gmail_message_id": "mock-gmail-f16"}
+    code, out = run_helper(base_url, f16_sent, [
+        "mark-sent", "--token", "mock-token-f16", "--gmail-message-id", "mock-gmail-f16",
+    ])
+    check("F-16: re-running mark-sent after the 500 confirms (exit 0)", code == 0, "exit %d: %s" % (code, out))
+    rec = load_records(f16_sent)[0]
+    check("F-16: confirmed send clears all pending markers incl. tracker_status/tracker_error",
+          rec["state"] == "sent"
+          and rec.get("gmail_message_id") == "mock-gmail-f16"
+          and "confirmation_pending" not in rec
+          and "pending_action" not in rec
+          and "tracker_status" not in rec
+          and "tracker_error" not in rec,
+          json.dumps(rec))
+
+    # --- F-16: mark-failed with HTTP 500 ------------------------------
+    MOCK["mark_status"] = 500
+    MOCK["mark_body"] = {"error": "Internal error"}
+    f16_fail = os.path.join(tmp, "records-f16-fail.json")
+    seed_records(f16_fail, [base_record("mock-token-f16", "registered")])
+    code, out = run_helper(base_url, f16_fail, [
+        "mark-failed", "--token", "mock-token-f16", "--reason", "mock failure",
+    ])
+    check("F-16: mark-failed with HTTP 500 exits 1", code == 1, "exit %d" % code)
+    rec = load_records(f16_fail)[0]
+    check("F-16: HTTP 500 mark-failed preserves the failure + pending markers + tracker error",
+          rec["state"] == "registered"
+          and rec.get("failure_reason") == "mock failure"
+          and rec.get("pending_state") == "failed"
+          and rec.get("confirmation_pending") is True
+          and rec.get("pending_action") == "failed"
+          and rec.get("tracker_status") == 500
+          and rec.get("tracker_error") == "Internal error",
+          json.dumps(rec))
+    MOCK["mark_status"] = 200
+    MOCK["mark_body"] = {"token": "mock-token-f16", "state": "failed"}
+    code, out = run_helper(base_url, f16_fail, [
+        "mark-failed", "--token", "mock-token-f16", "--reason", "mock failure",
+    ])
+    check("F-16: re-running mark-failed after the 500 confirms (exit 0)", code == 0, "exit %d: %s" % (code, out))
+    rec = load_records(f16_fail)[0]
+    check("F-16: confirmed failure clears all pending markers incl. tracker_status/tracker_error",
+          rec["state"] == "failed"
+          and rec.get("failure_reason") == "mock failure"
+          and "confirmation_pending" not in rec
+          and "pending_state" not in rec
+          and "tracker_status" not in rec
+          and "tracker_error" not in rec,
+          json.dumps(rec))
+
+    # --- F-16: supersede with HTTP 500 --------------------------------
+    MOCK["mark_status"] = 500
+    MOCK["mark_body"] = {"error": "Internal error"}
+    f16_sup = os.path.join(tmp, "records-f16-sup.json")
+    seed_records(f16_sup, [base_record("mock-token-f16", "registered")])
+    code, out = run_helper(base_url, f16_sup, [
+        "supersede", "--token", "mock-token-f16", "--reason", "mock supersede",
+    ])
+    check("F-16: supersede with HTTP 500 exits 1", code == 1, "exit %d" % code)
+    rec = load_records(f16_sup)[0]
+    check("F-16: HTTP 500 supersede preserves the reason + pending markers + tracker error",
+          rec["state"] == "registered"
+          and rec.get("superseded_reason") == "mock supersede"
+          and rec.get("confirmation_pending") is True
+          and rec.get("pending_action") == "superseded"
+          and rec.get("tracker_status") == 500
+          and rec.get("tracker_error") == "Internal error",
+          json.dumps(rec))
+    MOCK["mark_status"] = 200
+    MOCK["mark_body"] = {"token": "mock-token-f16", "state": "superseded",
+                         "superseded_at": "2026-12-01T00:00:00.000Z"}
+    code, out = run_helper(base_url, f16_sup, [
+        "supersede", "--token", "mock-token-f16", "--reason", "mock supersede",
+    ])
+    check("F-16: re-running supersede after the 500 confirms (exit 0)", code == 0, "exit %d: %s" % (code, out))
+    rec = load_records(f16_sup)[0]
+    check("F-16: confirmed supersede clears all pending markers incl. tracker_status/tracker_error",
+          rec["state"] == "superseded"
+          and rec.get("superseded_reason") == "mock supersede"
+          and "confirmation_pending" not in rec
+          and "tracker_status" not in rec
+          and "tracker_error" not in rec,
+          json.dumps(rec))
+
+    # --- F-16: 409 conflict on mark-sent ------------------------------
+    MOCK["mark_status"] = 409
+    MOCK["mark_body"] = {"error": "Message already sent with a different Gmail message ID; conflicting confirmation rejected"}
+    MOCK["report_status"] = 200
+    MOCK["report_body"] = {
+        "token": "mock-token-f16", "state": "sent",
+        "gmail_message_id": "tracker-stored-gmail-1",
+        "sent_at": "2026-12-01T00:00:00.000Z",
+    }
+    f16_conf = os.path.join(tmp, "records-f16-conflict.json")
+    seed_records(f16_conf, [base_record("mock-token-f16", "registered")])
+    code, out = run_helper(base_url, f16_conf, [
+        "mark-sent", "--token", "mock-token-f16", "--gmail-message-id", "my-gmail-id",
+    ])
+    check("F-16: mark-sent with a 409 conflict exits 1", code == 1, "exit %d" % code)
+    rec = load_records(f16_conf)[0]
+    check("F-16: 409 conflict leaves the local record untouched (no Gmail ID, no markers)",
+          rec["state"] == "registered"
+          and rec.get("gmail_message_id") is None
+          and "confirmation_pending" not in rec
+          and "tracker_status" not in rec,
+          json.dumps(rec))
+    check("F-16: conflict output names the tracker's stored Gmail ID and says the supplied ID was not recorded",
+          "tracker-stored-gmail-1" in out and "my-gmail-id" in out
+          and "NOT recorded locally" in out,
+          out)
+
+    # --- F-16: 409 conflict on mark-failed ----------------------------
+    MOCK["mark_status"] = 409
+    MOCK["mark_body"] = {"error": 'Cannot move send record from state "sent" to "failed"'}
+    f16_conf_f = os.path.join(tmp, "records-f16-conflict-fail.json")
+    seed_records(f16_conf_f, [base_record("mock-token-f16", "registered")])
+    code, out = run_helper(base_url, f16_conf_f, [
+        "mark-failed", "--token", "mock-token-f16", "--reason", "mock failure",
+    ])
+    check("F-16: mark-failed with a 409 conflict exits 1", code == 1, "exit %d" % code)
+    rec = load_records(f16_conf_f)[0]
+    check("F-16: 409 mark-failed leaves the local record untouched (no failure reason, no markers)",
+          rec["state"] == "registered"
+          and "failure_reason" not in rec
+          and "confirmation_pending" not in rec
+          and "tracker_status" not in rec,
+          json.dumps(rec))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
