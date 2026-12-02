@@ -33,7 +33,7 @@ email-tracking-pixel/
 │   ├── helper-error-test.py  Python tests: helper on mocked HTTP 500 / 409 + F-15 refusal (v10, T22) + F-17 idempotent supersede (v11, T23) + F-18 User-Agent (v12, T24)
 │   └── smoke-test.sh       End-to-end checks against a running Worker (local or deployed)
 ├── sent/                   Local send records (JSON) written by track_send.py
-└── TESTS.md                Section 5 test cases (T1–T24) as a checklist
+└── TESTS.md                Section 5 test cases (T1–T25) as a checklist
 ```
 
 ## Prerequisites
@@ -112,7 +112,7 @@ the daily expiry job locally. The smoke suite's check 20 uses it for
 the 105-token expiry run; without the flag that check is skipped, not
 failed.
 
-The full suite has 112 checks (numbered 0–28) and prints `ALL PASS`
+The full suite has 114 checks (numbered 0–29) and prints `ALL PASS`
 when every check passes; run it twice in a row after any change, as a
 single passing run can hide order-dependent state.
 
@@ -457,7 +457,7 @@ and covered by `scripts/smoke-test.sh` check 26 and `TESTS.md` T22.
    unchanged: 1 on failure, 0 on success. The HTTP 500 / 409 cases
    cannot be produced by the live Worker on demand, so they are
    covered by a mock-tracker test, `scripts/helper-error-test.py`
-   (42 assertions, stdlib only; 27 for F-15/F-16, 12 for F-17 and 3 for F-18),
+   (50 assertions, stdlib only; 27 for F-15/F-16, 12 for F-17, 3 for F-18 and 8 for F-19),
    run as part of smoke check 26 and again in check 27.
 
 ## v11 review fix — finding F-17 (T23)
@@ -511,6 +511,28 @@ register against the tracker, plus the tracked HTML it writes) and by
 3 new mock assertions in `scripts/helper-error-test.py` that capture
 the Request objects `api_request` builds (TESTS.md T24). The Worker
 code and the D1 schema are unchanged in v12.
+
+## v13 live-deployment fix — finding F-19 (T25)
+
+The v12 live smoke re-run against the deployed Worker finished 105
+pass, 4 fail, with check 28 (F-18) passing: three times in the run the
+connection was closed without a response (check 23 helper supersede,
+check 24 pending register, check 26 pending register) and the helper
+crashed with an unhandled `http.client.RemoteDisconnected` traceback,
+because `api_request` caught only `HTTPError` and `URLError` — a
+dropped connection is an `http.client.HTTPException`, not a `URLError`,
+so it propagated raw. The crashes cascaded: the registers never
+created their local records files, so the follow-up steps ran with an
+empty token. The fix is helper-only: `api_request` now also catches
+`http.client.HTTPException` and `OSError` and returns the same
+unreachable result as for `URLError`, so a mark call preserves the
+outcome locally with confirmation-pending markers and a register
+records the message locally as untracked, with a clean error and no
+traceback. It is covered by `scripts/smoke-test.sh` check 29 (a helper
+register against a throwaway local server that closes the connection
+without responding) and by 8 new mock assertions in
+`scripts/helper-error-test.py` (TESTS.md T25). The Worker code and the
+D1 schema are unchanged in v13.
 
 ## Kill switch
 

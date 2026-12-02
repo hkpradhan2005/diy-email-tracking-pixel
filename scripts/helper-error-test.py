@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Helper-level tests for the v10/v11/v12 review fixes (TESTS.md T22/T23/T24,
-F-15/F-16/F-17/F-18).
+"""Helper-level tests for the v10/v11/v12/v13 review fixes (TESTS.md T22/T23/T24/T25,
+F-15/F-16/F-17/F-18/F-19).
 
 Runs in plain Python (no wrangler, no network, no D1): a mock tracker
 HTTP server on 127.0.0.1 answers register / mark / report calls with
@@ -35,6 +35,12 @@ Covered:
          Cloudflare's edge rejects Python-urllib with HTTP 403 error
          1010 on the live workers.dev endpoint. Proved by capturing the
          Request objects api_request builds, with urlopen mocked.
+  F-19 — a connection dropped mid-request (http.client.RemoteDisconnected,
+         seen three times against the live Worker in the v12 smoke
+         re-run) must be treated as an unreachable tracker, not crash
+         the helper with a traceback. Proved two ways: api_request
+         with urlopen mocked to raise, and end-to-end through the mock
+         tracker with the connection closed without a response.
 
 Usage:
   python3 scripts/helper-error-test.py
@@ -88,6 +94,7 @@ MOCK = {
         "gmail_message_id": "tracker-stored-gmail-1",
         "sent_at": "2026-12-01T00:00:00.000Z",
     },
+    "drop_connection": False,
 }
 
 
@@ -103,10 +110,20 @@ class MockHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _drop(self):
+        # F-19: close the connection without sending any response,
+        # exactly like the live Worker did three times in the v12
+        # smoke re-run — the client then sees RemoteDisconnected.
+        self.close_connection = True
+        self.connection.close()
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         if length:
             self.rfile.read(length)
+        if MOCK["drop_connection"]:
+            self._drop()
+            return
         if self.path == "/api/messages":
             self._json(MOCK["register_status"], MOCK["register_body"])
         elif self.path.startswith("/api/messages/"):
@@ -115,6 +132,9 @@ class MockHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_GET(self):
+        if MOCK["drop_connection"]:
+            self._drop()
+            return
         if self.path.startswith("/api/reports/token/"):
             self._json(MOCK["report_status"], MOCK["report_body"])
         else:
@@ -224,6 +244,57 @@ def run_user_agent_checks(track_send):
           len(captured) == 2
           and all(ua(r) and "Python-urllib" not in ua(r) for r in captured),
           repr([ua(r) for r in captured]))
+
+
+def run_dropped_connection_api_checks(track_send):
+    """F-19 (T25): api_request must treat a dropped connection as an
+    unreachable tracker, not crash the helper.
+
+    In the v12 live smoke re-run the connection to the deployed Worker
+    was closed without a response three times (check 23 helper
+    supersede, check 24 pending register, check 26 pending register)
+    and the helper crashed with an unhandled http.client.
+    RemoteDisconnected traceback, because api_request caught only
+    HTTPError and URLError. RemoteDisconnected is an
+    http.client.HTTPException, not a URLError, so it propagated raw.
+    urlopen is mocked here to raise it (and, separately, a plain
+    ConnectionResetError for the OSError branch) so api_request's
+    return value can be checked directly.
+    """
+    import http.client
+
+    def raising_disconnect(req, timeout=30):
+        raise http.client.RemoteDisconnected(
+            "Remote end closed connection without response")
+
+    def raising_reset(req, timeout=30):
+        raise ConnectionResetError(104, "Connection reset by peer")
+
+    real_urlopen = urllib.request.urlopen
+    try:
+        urllib.request.urlopen = raising_disconnect
+        try:
+            status, resp = track_send.api_request(
+                "http://127.0.0.1:9", "test-secret", "POST", "/api/messages",
+                {"sending_account": "sender@example.com"})
+        except Exception as e:  # noqa: BLE001 — the failure IS the assertion
+            status, resp = None, {"raised": "%s: %s" % (type(e).__name__, e)}
+        check("F-19: api_request returns (None, error) on RemoteDisconnected instead of raising",
+              status is None and isinstance(resp, dict)
+              and "Could not reach tracker" in resp.get("error", ""),
+              repr(resp))
+        urllib.request.urlopen = raising_reset
+        try:
+            status, resp = track_send.api_request(
+                "http://127.0.0.1:9", "test-secret", "GET", "/api/settings")
+        except Exception as e:  # noqa: BLE001 — the failure IS the assertion
+            status, resp = None, {"raised": "%s: %s" % (type(e).__name__, e)}
+        check("F-19: api_request returns (None, error) on ConnectionResetError instead of raising",
+              status is None and isinstance(resp, dict)
+              and "Could not reach tracker" in resp.get("error", ""),
+              repr(resp))
+    finally:
+        urllib.request.urlopen = real_urlopen
 
 
 def main():
@@ -602,6 +673,50 @@ def run_scenarios(base_url):
 
     # --- F-18: User-Agent header (live-deployment finding) ------------
     run_user_agent_checks(load_helper())
+
+    # --- F-19: dropped connection is an unreachable tracker, not a crash
+    # In the v12 live smoke re-run the connection to the deployed Worker
+    # was closed without a response three times (check 23 helper
+    # supersede, check 24 pending register, check 26 pending register)
+    # and the helper crashed with an unhandled RemoteDisconnected
+    # traceback. The mock drops the connection the same way; the helper
+    # must return the same unreachable result as for URLError, so a
+    # mark call preserves the outcome locally and a register records
+    # the message locally as untracked.
+    run_dropped_connection_api_checks(load_helper())
+    MOCK["drop_connection"] = True
+    try:
+        f19_sent = os.path.join(tmp, "records-f19-sent.json")
+        seed_records(f19_sent, [base_record("mock-token-f19", "registered")])
+        code, out = run_helper(base_url, f19_sent, [
+            "mark-sent", "--token", "mock-token-f19", "--gmail-message-id", "mock-gmail-f19",
+        ])
+        check("F-19: mark-sent against a dropping tracker exits 1, no traceback",
+              code == 1 and "Traceback" not in out, "exit %d: %s" % (code, out))
+        check("F-19: dropped mark-sent says the tracker could not be reached",
+              "Could not reach tracker" in out, out)
+        rec = load_records(f19_sent)[0]
+        check("F-19: dropped mark-sent preserves the Gmail ID as sent_pending with markers",
+              rec["state"] == "sent_pending"
+              and rec.get("gmail_message_id") == "mock-gmail-f19"
+              and rec.get("confirmation_pending") is True
+              and rec.get("pending_action") == "sent",
+              json.dumps(rec))
+        f19_reg = os.path.join(tmp, "records-f19-register.json")
+        out_reg = os.path.join(tmp, "tracked-f19.html")
+        code, out = register(f19_reg, out_reg, message_ref="mock-f19")
+        check("F-19: register against a dropping tracker exits 1, no traceback",
+              code == 1 and "Traceback" not in out, "exit %d: %s" % (code, out))
+        check("F-19: dropped register says the tracker could not be reached",
+              "Could not reach tracker" in out, out)
+        recs = load_records(f19_reg) if os.path.exists(f19_reg) else []
+        check("F-19: dropped register records the message locally as untracked, no HTML",
+              len(recs) == 1 and recs[0]["state"] == "untracked"
+              and recs[0]["token"].startswith("untracked-")
+              and not os.path.exists(out_reg),
+              json.dumps(recs))
+    finally:
+        MOCK["drop_connection"] = False
 
 
 if __name__ == "__main__":

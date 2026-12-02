@@ -868,7 +868,7 @@ fi
 # refused the same way (via the Worker's 409); a plain registered
 # record still re-registers normally. The HTTP 500 / 409 mock cases
 # cannot be produced by the live Worker on demand, so they are covered
-# by scripts/helper-error-test.py (27 assertions) at the end of this
+# by scripts/helper-error-test.py (50 assertions) at the end of this
 # check instead.
 printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-26.html
 V10_PEND_REF="smoke-v10-pending-$(date +%s)"
@@ -964,12 +964,12 @@ ok = (len(rs) == 1 and rs[0]['token'] == '$V10_REG_TOKEN' and rs[0]['state'] == 
 sys.exit(0 if ok else 1)" \
   && pass "re-registered record stays a single registered record with the same token" \
   || fail "re-registered record stays a single registered record with the same token"
-# Mocked HTTP 500 / 409 cases (F-16) + mock F-15 cases: 42 assertions.
+# Mocked HTTP 500 / 409 cases (F-16) + mock F-15 cases: 50 assertions.
 if [ -f "$PROJECT_DIR/scripts/helper-error-test.py" ]; then
   if python3 "$PROJECT_DIR/scripts/helper-error-test.py" >/tmp/smoke-helper-error-test.txt 2>&1; then
-    pass "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 42 assertions)"
+    pass "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 50 assertions)"
   else
-    fail "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 42 assertions)"
+    fail "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 50 assertions)"
     cat /tmp/smoke-helper-error-test.txt
   fi
 else
@@ -986,7 +986,7 @@ fi
 # response would have left, and the helper supersede retry must
 # reconcile it. The old-Worker 409 + report-read reconcile path
 # cannot be produced by the live Worker, so it is covered by the mock
-# cases in scripts/helper-error-test.py (42 assertions) at the end of
+# cases in scripts/helper-error-test.py (50 assertions) at the end of
 # this check instead.
 printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-27.html
 F17_LOST_REF="smoke-v11-lost-$(date +%s)"
@@ -1089,9 +1089,9 @@ sys.exit(0 if ok else 1)" \
 # in depth) + mock idempotent-200 cases: 13 new assertions, 40 total.
 if [ -f "$PROJECT_DIR/scripts/helper-error-test.py" ]; then
   if python3 "$PROJECT_DIR/scripts/helper-error-test.py" >/tmp/smoke-helper-error-test-27.txt 2>&1; then
-    pass "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 42 assertions)"
+    pass "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 50 assertions)"
   else
-    fail "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 42 assertions)"
+    fail "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 50 assertions)"
     cat /tmp/smoke-helper-error-test-27.txt
   fi
 else
@@ -1125,6 +1125,57 @@ sys.exit(0 if r.get('token') else 1)" \
 [ -f /tmp/smoke-tracked-28.html ] && grep -q "\.gif" /tmp/smoke-tracked-28.html \
   && pass "helper register writes tracked HTML with the pixel URL (F-18)" \
   || fail "helper register writes tracked HTML with the pixel URL (F-18)"
+
+# 29. v13 live-deployment fix (T25, finding F-19): the helper must cope
+# with a connection dropped mid-request. In the v12 live smoke re-run
+# the connection to the deployed Worker was closed without a response
+# three times (check 23 helper supersede, check 24 pending register,
+# check 26 pending register) and the helper crashed with an unhandled
+# RemoteDisconnected traceback, because api_request caught only
+# HTTPError and URLError. A throwaway local server accepts a
+# connection and closes it without responding; the helper must exit 1
+# with a clean "Could not reach tracker" message (no traceback) and
+# record the message locally as untracked, exactly as for an
+# unreachable tracker.
+cat > /tmp/smoke-drop-server.py <<'PYEOF'
+import socket
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(5)
+with open("/tmp/smoke-drop-port.txt", "w") as f:
+    f.write(str(srv.getsockname()[1]))
+while True:
+    conn, _ = srv.accept()
+    conn.close()
+PYEOF
+rm -f /tmp/smoke-drop-port.txt
+python3 /tmp/smoke-drop-server.py >/dev/null 2>&1 &
+DROP_PID=$!
+for _ in $(seq 1 50); do [ -f /tmp/smoke-drop-port.txt ] && break; sleep 0.1; done
+DROP_PORT=$(cat /tmp/smoke-drop-port.txt 2>/dev/null || echo "")
+printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-29.html
+F19_FILE=/tmp/smoke-records-29.json
+rm -f "$F19_FILE" /tmp/smoke-tracked-29.html
+TRACKER_BASE_URL="http://127.0.0.1:$DROP_PORT" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$F19_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "smoke-f19-$(date +%s)" \
+  --subject "Smoke F-19" --html-body-file /tmp/smoke-body-29.html \
+  --out-html /tmp/smoke-tracked-29.html >/tmp/smoke-reg-29-out.txt 2>&1
+F19_CODE=$?
+kill "$DROP_PID" 2>/dev/null
+[ -n "$DROP_PORT" ] && [ "$F19_CODE" = "1" ] && grep -q "Could not reach tracker" /tmp/smoke-reg-29-out.txt && ! grep -q "Traceback" /tmp/smoke-reg-29-out.txt \
+  && pass "helper register against a dropping tracker exits 1 with a clean unreachable message (F-19)" \
+  || fail "helper register against a dropping tracker exits 1 with a clean unreachable message (F-19) (exit $F19_CODE)"
+python3 -c "
+import json, sys
+recs = json.load(open('/tmp/smoke-records-29.json'))
+r = recs[0]
+sys.exit(0 if len(recs) == 1 and r.get('state') == 'untracked' and r.get('token', '').startswith('untracked-') else 1)" \
+  && [ ! -f /tmp/smoke-tracked-29.html ] \
+  && pass "dropped register records the message locally as untracked, no HTML (F-19)" \
+  || fail "dropped register records the message locally as untracked, no HTML (F-19)"
 
 say "== Done: $([ "$FAIL" = 0 ] && echo ALL PASS || echo FAILURES PRESENT) =="
 exit "$FAIL"

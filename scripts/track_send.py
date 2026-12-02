@@ -42,6 +42,7 @@ No real email addresses are hard-coded here; pass them as arguments.
 """
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -85,6 +86,16 @@ def api_request(base_url, secret, method, path, payload=None):
         return e.code, body
     except urllib.error.URLError as e:
         return None, {"error": "Could not reach tracker at %s: %s" % (url, e.reason)}
+    except (http.client.HTTPException, OSError) as e:
+        # F-19 (v13): a connection dropped mid-request (for example
+        # http.client.RemoteDisconnected, seen three times against the
+        # live Worker in the v12 smoke re-run) is not wrapped in
+        # URLError — it propagates raw and crashed the helper with a
+        # traceback. Treat it exactly as an unreachable tracker: the
+        # callers already preserve the outcome locally with pending
+        # markers (mark-sent / mark-failed / supersede) or record the
+        # message locally as untracked (register).
+        return None, {"error": "Could not reach tracker at %s: %s" % (url, e)}
 
 
 def load_records():
