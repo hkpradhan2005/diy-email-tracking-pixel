@@ -30,10 +30,10 @@ email-tracking-pixel/
 │   ├── track_send.py       Muse-side helper: register / build HTML / mark sent|failed / report
 │   ├── node-router-test.mjs  Regression test: rejected handlers return 500 JSON (Finding 6)
 │   ├── node-atomicity-test.mjs  Node tests: atomic mark-sent + concurrent duplicate registration (v9, T21)
-│   ├── helper-error-test.py  Python tests: helper on mocked HTTP 500 / 409 + F-15 refusal (v10, T22) + F-17 idempotent supersede (v11, T23)
+│   ├── helper-error-test.py  Python tests: helper on mocked HTTP 500 / 409 + F-15 refusal (v10, T22) + F-17 idempotent supersede (v11, T23) + F-18 User-Agent (v12, T24)
 │   └── smoke-test.sh       End-to-end checks against a running Worker (local or deployed)
 ├── sent/                   Local send records (JSON) written by track_send.py
-└── TESTS.md                Section 5 test cases (T1–T23) as a checklist
+└── TESTS.md                Section 5 test cases (T1–T24) as a checklist
 ```
 
 ## Prerequisites
@@ -112,7 +112,7 @@ the daily expiry job locally. The smoke suite's check 20 uses it for
 the 105-token expiry run; without the flag that check is skipped, not
 failed.
 
-The full suite has 110 checks (numbered 0–27) and prints `ALL PASS`
+The full suite has 112 checks (numbered 0–28) and prints `ALL PASS`
 when every check passes; run it twice in a row after any change, as a
 single passing run can hide order-dependent state.
 
@@ -457,7 +457,7 @@ and covered by `scripts/smoke-test.sh` check 26 and `TESTS.md` T22.
    unchanged: 1 on failure, 0 on success. The HTTP 500 / 409 cases
    cannot be produced by the live Worker on demand, so they are
    covered by a mock-tracker test, `scripts/helper-error-test.py`
-   (39 assertions, stdlib only; 27 for F-15/F-16 and 12 for F-17),
+   (42 assertions, stdlib only; 27 for F-15/F-16, 12 for F-17 and 3 for F-18),
    run as part of smoke check 26 and again in check 27.
 
 ## v11 review fix — finding F-17 (T23)
@@ -494,6 +494,23 @@ in check 23) and `TESTS.md` T23.
    (exit 1, local record untouched, pending markers kept), and 409s
    on mark-sent / mark-failed are unchanged. Mark-failed retries are
    unchanged (re-marking failed already returns 200).
+
+## v12 live-deployment fix — finding F-18 (T24)
+
+The first live smoke run against the deployed Worker failed in the
+helper, not the Worker: `scripts/track_send.py` sent Python urllib's
+default User-Agent (`Python-urllib/3.x`), which Cloudflare's edge
+rejects with HTTP 403 error 1010 on the live workers.dev endpoint, so
+the helper's register never reached the Worker and no local records
+file was created (smoke checks 24, 26 and 27 all failed downstream of
+it). Local runs never saw this because they hit wrangler dev on
+localhost. The fix is helper-only: `api_request` now sends the
+explicit header `User-Agent: diy-email-tracking-pixel/1.0` on every
+request. It is covered by `scripts/smoke-test.sh` check 28 (a helper
+register against the tracker, plus the tracked HTML it writes) and by
+3 new mock assertions in `scripts/helper-error-test.py` that capture
+the Request objects `api_request` builds (TESTS.md T24). The Worker
+code and the D1 schema are unchanged in v12.
 
 ## Kill switch
 

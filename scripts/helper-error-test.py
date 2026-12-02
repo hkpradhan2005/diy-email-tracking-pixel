@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Helper-level tests for the v10/v11 review fixes (TESTS.md T22/T23,
-F-15/F-16/F-17).
+"""Helper-level tests for the v10/v11/v12 review fixes (TESTS.md T22/T23/T24,
+F-15/F-16/F-17/F-18).
 
 Runs in plain Python (no wrangler, no network, no D1): a mock tracker
 HTTP server on 127.0.0.1 answers register / mark / report calls with
@@ -30,18 +30,25 @@ Covered:
          mark_conflict path, while a 409 whose report shows sent (or
          cannot be read) stays a conflict with the local record
          untouched.
+  F-18 — every helper request must carry the fixed User-Agent
+         (diy-email-tracking-pixel/1.0), never Python-urllib's default:
+         Cloudflare's edge rejects Python-urllib with HTTP 403 error
+         1010 on the live workers.dev endpoint. Proved by capturing the
+         Request objects api_request builds, with urlopen mocked.
 
 Usage:
   python3 scripts/helper-error-test.py
 Exit code 0 = pass, 1 = fail.
 """
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -155,6 +162,68 @@ def base_record(token, state, **extra):
     }
     rec.update(extra)
     return rec
+
+
+def load_helper():
+    """Import track_send.py as a module (it has no import-time side effects)."""
+    spec = importlib.util.spec_from_file_location("track_send", HELPER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_user_agent_checks(track_send):
+    """F-18 (T24): every helper request must carry the fixed User-Agent.
+
+    Cloudflare's edge rejects Python urllib's default User-Agent
+    (Python-urllib/3.x) with HTTP 403 error 1010 on the live
+    workers.dev endpoint, so the helper could not register against the
+    deployed Worker at all. Local runs never saw this because they hit
+    wrangler dev on localhost. api_request must therefore set an
+    explicit, ordinary User-Agent on every request. urlopen is mocked
+    here so the Request objects api_request builds can be inspected
+    directly; the mock returns a minimal 200 JSON body.
+    """
+    captured = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_urlopen(req, timeout=30):
+        captured.append(req)
+        return FakeResponse()
+
+    real_urlopen = urllib.request.urlopen
+    urllib.request.urlopen = fake_urlopen
+    try:
+        track_send.api_request("http://127.0.0.1:9", "test-secret", "GET", "/api/settings")
+        track_send.api_request("http://127.0.0.1:9", "test-secret", "POST", "/api/messages",
+                               {"sending_account": "sender@example.com"})
+    finally:
+        urllib.request.urlopen = real_urlopen
+
+    def ua(req):
+        return req.get_header("User-agent")
+
+    check("F-18: GET request sends User-Agent diy-email-tracking-pixel/1.0",
+          len(captured) >= 1 and ua(captured[0]) == "diy-email-tracking-pixel/1.0",
+          repr(ua(captured[0])) if captured else "no request captured")
+    check("F-18: POST request sends User-Agent diy-email-tracking-pixel/1.0",
+          len(captured) >= 2 and ua(captured[1]) == "diy-email-tracking-pixel/1.0",
+          repr(ua(captured[1])) if len(captured) >= 2 else "no second request captured")
+    check("F-18: no request carries a Python-urllib User-Agent",
+          len(captured) == 2
+          and all(ua(r) and "Python-urllib" not in ua(r) for r in captured),
+          repr([ua(r) for r in captured]))
 
 
 def main():
@@ -530,6 +599,9 @@ def run_scenarios(base_url):
           and rec.get("confirmation_pending") is True
           and rec.get("pending_action") == "superseded",
           json.dumps(rec))
+
+    # --- F-18: User-Agent header (live-deployment finding) ------------
+    run_user_agent_checks(load_helper())
 
 
 if __name__ == "__main__":

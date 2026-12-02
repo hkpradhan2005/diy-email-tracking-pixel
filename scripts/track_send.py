@@ -66,6 +66,12 @@ def api_request(base_url, secret, method, path, payload=None):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Authorization", "Bearer " + secret)
+    # F-18 (v12): send an explicit, ordinary User-Agent. Python's
+    # default (Python-urllib/3.x) is rejected by Cloudflare's edge
+    # with HTTP 403 error 1010 on the live workers.dev endpoint, so
+    # the helper could not register against the deployed Worker at all
+    # (local runs never saw this: they hit wrangler dev on localhost).
+    req.add_header("User-Agent", "diy-email-tracking-pixel/1.0")
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:

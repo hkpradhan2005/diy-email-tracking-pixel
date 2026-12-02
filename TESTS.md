@@ -1,4 +1,4 @@
-# Section 5 Test Cases (T1–T23) — Checklist
+# Section 5 Test Cases (T1–T24) — Checklist
 
 Source: design document Section 5.1 (`DIY_Email_Tracking_Pixel_v9.docx`).
 All testing uses the owner's own email addresses only — no customer or
@@ -14,7 +14,7 @@ outreach contact is ever a test recipient.
 
 ## Acceptance rules (Section 5.2)
 
-- T1, T4, T7, T10, T12, T13, T14, T15, T17, T18, T19, T20, T21, T22, T23 must pass exactly as described. Any
+- T1, T4, T7, T10, T12, T13, T14, T15, T17, T18, T19, T20, T21, T22, T23, T24 must pass exactly as described. Any
   failure stops the pilot until it is fixed and retested.
 - T2, T3, T5, T6, T8, T11 and T16 are characterisation tests: they pass by
   documenting what actually happens (caching, automatic requests, forwarded
@@ -23,7 +23,7 @@ outreach contact is ever a test recipient.
   that is really the design working as documented (e.g. a repeat view
   recording nothing, or an unopened email recording an automatic request) is
   a pass, plus a required note in the reporting guidance.
-- T17, T18, T19, T20, T21, T22 and T23 are code-level review fixes (v7/v8/v9/v10/v11); they are in
+- T17, T18, T19, T20, T21, T22, T23 and T24 are code-level review fixes (v7/v8/v9/v10/v11/v12); they are in
   the must-pass list above.
 
 ## Checklist
@@ -98,3 +98,9 @@ outreach contact is ever a test recipient.
 | # | Test | When | Expected result | Status |
 |---|------|------|-----------------|--------|
 | T23 | Review fix (Section 4.11, finding F-17, 2 Dec 2026): a supersede whose response was lost must reconcile on retry | Before deployment (code-level) | Repeating a supersede returns 200 with `idempotent: true` and the ORIGINAL `superseded_at` (never a new timestamp) and the stored `superseded_reason`; superseding a sent record still returns 409. The helper retry reconciles the local record to superseded with the server timestamp and reason and clears all pending markers (exit 0, output notes the idempotent supersede). Reason precedence on the helper's 200 path: the server's stored reason wins when present; else the retry's reason; else the reason already on the local record — a retry with a different reason, or with no reason, never overwrites the stored reason. Defence in depth: against a tracker that still returns 409 for an already-superseded record, the helper's conflict path reads the token report and reconciles the local record to superseded with the server timestamp when the report shows superseded (exit 0); a 409 whose report shows sent, or cannot be read, stays a conflict (exit 1, local record untouched, pending markers kept). Mark-failed retries are unchanged. Covered by `scripts/smoke-test.sh` check 23 (repeat-supersede assertion updated to the idempotent 200) and check 27 (7 checks: live-Worker lost-response retry + sent-record conflict + reason precedence, and `scripts/helper-error-test.py`, 39 assertions, 12 of them F-17 mock cases) | ☐ |
+
+## v12 live-deployment fix (T24)
+
+| # | Test | When | Expected result | Status |
+|---|------|------|-----------------|--------|
+| T24 | Live-deployment fix (Section 4.12, finding F-18, 2 Dec 2026): the sending helper must be able to register against the deployed Worker — Cloudflare's edge rejects Python urllib's default User-Agent with HTTP 403 error 1010 | Before deployment (code-level) | Every helper request carries the explicit header `User-Agent: diy-email-tracking-pixel/1.0` — never Python-urllib's default — on both GET-style calls (no payload) and POSTs with a payload. A helper register against the live tracker exits 0, records the token locally and writes tracked HTML carrying the pixel URL. Covered by `scripts/smoke-test.sh` check 28 (2 checks: helper register against the tracker + tracked HTML written) and `scripts/helper-error-test.py`, 42 assertions, 3 of them F-18 mock cases (captured Request headers) | ☐ |

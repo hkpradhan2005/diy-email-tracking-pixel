@@ -964,12 +964,12 @@ ok = (len(rs) == 1 and rs[0]['token'] == '$V10_REG_TOKEN' and rs[0]['state'] == 
 sys.exit(0 if ok else 1)" \
   && pass "re-registered record stays a single registered record with the same token" \
   || fail "re-registered record stays a single registered record with the same token"
-# Mocked HTTP 500 / 409 cases (F-16) + mock F-15 cases: 39 assertions.
+# Mocked HTTP 500 / 409 cases (F-16) + mock F-15 cases: 42 assertions.
 if [ -f "$PROJECT_DIR/scripts/helper-error-test.py" ]; then
   if python3 "$PROJECT_DIR/scripts/helper-error-test.py" >/tmp/smoke-helper-error-test.txt 2>&1; then
-    pass "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 39 assertions)"
+    pass "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 42 assertions)"
   else
-    fail "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 39 assertions)"
+    fail "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 42 assertions)"
     cat /tmp/smoke-helper-error-test.txt
   fi
 else
@@ -986,7 +986,7 @@ fi
 # response would have left, and the helper supersede retry must
 # reconcile it. The old-Worker 409 + report-read reconcile path
 # cannot be produced by the live Worker, so it is covered by the mock
-# cases in scripts/helper-error-test.py (39 assertions) at the end of
+# cases in scripts/helper-error-test.py (42 assertions) at the end of
 # this check instead.
 printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-27.html
 F17_LOST_REF="smoke-v11-lost-$(date +%s)"
@@ -1089,14 +1089,42 @@ sys.exit(0 if ok else 1)" \
 # in depth) + mock idempotent-200 cases: 13 new assertions, 40 total.
 if [ -f "$PROJECT_DIR/scripts/helper-error-test.py" ]; then
   if python3 "$PROJECT_DIR/scripts/helper-error-test.py" >/tmp/smoke-helper-error-test-27.txt 2>&1; then
-    pass "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 39 assertions)"
+    pass "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 42 assertions)"
   else
-    fail "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 39 assertions)"
+    fail "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 42 assertions)"
     cat /tmp/smoke-helper-error-test-27.txt
   fi
 else
   fail "helper-error-test.py is missing"
 fi
+
+# 28. v12 live-deployment fix (T24, finding F-18): the helper must be
+# able to register against the tracker at all. Cloudflare's edge
+# rejects Python urllib's default User-Agent with HTTP 403 error 1010
+# on the live workers.dev endpoint, so before v12 the helper's register
+# failed here and no local records file was created (checks 24, 26 and
+# 27 all failed downstream of it). The helper now sends User-Agent
+# diy-email-tracking-pixel/1.0. This check registers through the
+# helper, exactly as a real send would.
+printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-28.html
+F18_FILE=/tmp/smoke-records-28.json
+rm -f "$F18_FILE" /tmp/smoke-tracked-28.html
+TRACKER_BASE_URL="$BASE" TRACKER_API_SECRET="$SECRET" TRACKER_RECORDS_FILE="$F18_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "smoke-f18-$(date +%s)" \
+  --subject "Smoke F-18" --html-body-file /tmp/smoke-body-28.html \
+  --out-html /tmp/smoke-tracked-28.html >/tmp/smoke-reg-28-out.txt 2>&1
+F18_CODE=$?
+[ "$F18_CODE" = "0" ] && python3 -c "
+import json, sys
+r = json.load(open('/tmp/smoke-records-28.json'))[0]
+sys.exit(0 if r.get('token') else 1)" \
+  && pass "helper register exits 0 and records the token (F-18)" \
+  || fail "helper register exits 0 and records the token (F-18) (exit $F18_CODE)"
+[ -f /tmp/smoke-tracked-28.html ] && grep -q "\.gif" /tmp/smoke-tracked-28.html \
+  && pass "helper register writes tracked HTML with the pixel URL (F-18)" \
+  || fail "helper register writes tracked HTML with the pixel URL (F-18)"
 
 say "== Done: $([ "$FAIL" = 0 ] && echo ALL PASS || echo FAILURES PRESENT) =="
 exit "$FAIL"
