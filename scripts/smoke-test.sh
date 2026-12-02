@@ -868,7 +868,7 @@ fi
 # refused the same way (via the Worker's 409); a plain registered
 # record still re-registers normally. The HTTP 500 / 409 mock cases
 # cannot be produced by the live Worker on demand, so they are covered
-# by scripts/helper-error-test.py (50 assertions) at the end of this
+# by scripts/helper-error-test.py (56 assertions) at the end of this
 # check instead.
 printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-26.html
 V10_PEND_REF="smoke-v10-pending-$(date +%s)"
@@ -964,12 +964,12 @@ ok = (len(rs) == 1 and rs[0]['token'] == '$V10_REG_TOKEN' and rs[0]['state'] == 
 sys.exit(0 if ok else 1)" \
   && pass "re-registered record stays a single registered record with the same token" \
   || fail "re-registered record stays a single registered record with the same token"
-# Mocked HTTP 500 / 409 cases (F-16) + mock F-15 cases: 50 assertions.
+# Mocked HTTP 500 / 409 cases (F-16) + mock F-15 cases: 56 assertions.
 if [ -f "$PROJECT_DIR/scripts/helper-error-test.py" ]; then
   if python3 "$PROJECT_DIR/scripts/helper-error-test.py" >/tmp/smoke-helper-error-test.txt 2>&1; then
-    pass "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 50 assertions)"
+    pass "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 56 assertions)"
   else
-    fail "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 50 assertions)"
+    fail "helper HTTP 500 / 409 handling + mocked F-15 refusal (helper-error-test.py, 56 assertions)"
     cat /tmp/smoke-helper-error-test.txt
   fi
 else
@@ -986,7 +986,7 @@ fi
 # response would have left, and the helper supersede retry must
 # reconcile it. The old-Worker 409 + report-read reconcile path
 # cannot be produced by the live Worker, so it is covered by the mock
-# cases in scripts/helper-error-test.py (50 assertions) at the end of
+# cases in scripts/helper-error-test.py (56 assertions) at the end of
 # this check instead.
 printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-27.html
 F17_LOST_REF="smoke-v11-lost-$(date +%s)"
@@ -1089,9 +1089,9 @@ sys.exit(0 if ok else 1)" \
 # in depth) + mock idempotent-200 cases: 13 new assertions, 40 total.
 if [ -f "$PROJECT_DIR/scripts/helper-error-test.py" ]; then
   if python3 "$PROJECT_DIR/scripts/helper-error-test.py" >/tmp/smoke-helper-error-test-27.txt 2>&1; then
-    pass "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 50 assertions)"
+    pass "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 56 assertions)"
   else
-    fail "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 50 assertions)"
+    fail "mock F-17 idempotent-200 + old-Worker 409 reconcile cases (helper-error-test.py, 56 assertions)"
     cat /tmp/smoke-helper-error-test-27.txt
   fi
 else
@@ -1176,6 +1176,87 @@ sys.exit(0 if len(recs) == 1 and r.get('state') == 'untracked' and r.get('token'
   && [ ! -f /tmp/smoke-tracked-29.html ] \
   && pass "dropped register records the message locally as untracked, no HTML (F-19)" \
   || fail "dropped register records the message locally as untracked, no HTML (F-19)"
+
+# 30. v14 live-deployment fix (T26, finding F-20): one retry after a
+# lost response. Two consecutive live v13 smoke re-runs failed on
+# different checks (104/7 then 106/5) because the reply to a call was
+# lost — the request had landed server-side but the response never
+# arrived, so the local record stayed pending/untracked and the next
+# step failed. A throwaway local server closes the FIRST connection
+# without responding and answers the SECOND with a canned 201 register
+# response; the helper must retry once and succeed — exit 0, tracked
+# HTML written with the pixel URL, and the message recorded locally as
+# registered with the real token (not untracked).
+cat > /tmp/smoke-retry-server.py <<'PYEOF'
+import json
+import re
+import socket
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(5)
+with open("/tmp/smoke-retry-port.txt", "w") as f:
+    f.write(str(srv.getsockname()[1]))
+# Connection 1: close without responding (the F-19 drop).
+conn, _ = srv.accept()
+conn.close()
+# Connection 2: the retry. Read the request, answer with a canned 201
+# register response carrying a real token and pixel URL.
+conn, _ = srv.accept()
+data = b""
+while b"\r\n\r\n" not in data:
+    chunk = conn.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+m = re.search(rb"Content-Length: (\d+)", data, re.IGNORECASE)
+if m:
+    want = int(m.group(1))
+    body = data.split(b"\r\n\r\n", 1)[1]
+    while len(body) < want:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        body += chunk
+payload = json.dumps({
+    "token": "retry-token-abc123",
+    "pixel_url": "http://127.0.0.1:%d/p/retry-token-abc123.gif" % srv.getsockname()[1],
+    "state": "registered",
+    "repeat_setting": {"include_same_signal": False, "include_different_signal": True,
+                       "mode": "different-signal-only", "level": "global"},
+    "expires_at": "2027-03-02T02:00:00.000Z",
+    "duplicate": False,
+}).encode("utf-8")
+conn.sendall(b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: "
+             + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
+conn.close()
+PYEOF
+rm -f /tmp/smoke-retry-port.txt
+python3 /tmp/smoke-retry-server.py >/dev/null 2>&1 &
+RETRY_PID=$!
+for _ in $(seq 1 50); do [ -f /tmp/smoke-retry-port.txt ] && break; sleep 0.1; done
+RETRY_PORT=$(cat /tmp/smoke-retry-port.txt 2>/dev/null || echo "")
+printf '<html><body><p>hi</p></body></html>' > /tmp/smoke-body-30.html
+F20_FILE=/tmp/smoke-records-30.json
+rm -f "$F20_FILE" /tmp/smoke-tracked-30.html
+TRACKER_BASE_URL="http://127.0.0.1:$RETRY_PORT" TRACKER_API_SECRET="<redacted>" TRACKER_RECORDS_FILE="$F20_FILE" \
+  python3 "$PROJECT_DIR/scripts/track_send.py" register \
+  --recipient recipient@example.com --account sender@example.com \
+  --batch smoke-test --message-ref "smoke-f20-$(date +%s)" \
+  --subject "Smoke F-20" --html-body-file /tmp/smoke-body-30.html \
+  --out-html /tmp/smoke-tracked-30.html >/tmp/smoke-reg-30-out.txt 2>&1
+F20_CODE=$?
+kill "$RETRY_PID" 2>/dev/null
+[ -n "$RETRY_PORT" ] && [ "$F20_CODE" = "0" ] && [ -f /tmp/smoke-tracked-30.html ] && grep -q "retry-token-abc123.gif" /tmp/smoke-tracked-30.html \
+  && pass "helper register against a once-dropping tracker retries and writes tracked HTML (F-20)" \
+  || fail "helper register against a once-dropping tracker retries and writes tracked HTML (F-20) (exit $F20_CODE)"
+python3 -c "
+import json, sys
+recs = json.load(open('/tmp/smoke-records-30.json'))
+r = recs[0]
+sys.exit(0 if len(recs) == 1 and r.get('state') == 'registered' and r.get('token') == 'retry-token-abc123' else 1)" \
+  && pass "retry records the message locally as registered with the real token, not untracked (F-20)" \
+  || fail "retry records the message locally as registered with the real token, not untracked (F-20)"
 
 say "== Done: $([ "$FAIL" = 0 ] && echo ALL PASS || echo FAILURES PRESENT) =="
 exit "$FAIL"

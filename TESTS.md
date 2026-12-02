@@ -1,4 +1,4 @@
-# Section 5 Test Cases (T1–T25) — Checklist
+# Section 5 Test Cases (T1–T26) — Checklist
 
 Source: design document Section 5.1 (`DIY_Email_Tracking_Pixel_v9.docx`).
 All testing uses the owner's own email addresses only — no customer or
@@ -14,7 +14,7 @@ outreach contact is ever a test recipient.
 
 ## Acceptance rules (Section 5.2)
 
-- T1, T4, T7, T10, T12, T13, T14, T15, T17, T18, T19, T20, T21, T22, T23, T24, T25 must pass exactly as described. Any
+- T1, T4, T7, T10, T12, T13, T14, T15, T17, T18, T19, T20, T21, T22, T23, T24, T25, T26 must pass exactly as described. Any
   failure stops the pilot until it is fixed and retested.
 - T2, T3, T5, T6, T8, T11 and T16 are characterisation tests: they pass by
   documenting what actually happens (caching, automatic requests, forwarded
@@ -23,7 +23,7 @@ outreach contact is ever a test recipient.
   that is really the design working as documented (e.g. a repeat view
   recording nothing, or an unopened email recording an automatic request) is
   a pass, plus a required note in the reporting guidance.
-- T17, T18, T19, T20, T21, T22, T23, T24 and T25 are code-level review fixes (v7/v8/v9/v10/v11/v12/v13); they are in
+- T17, T18, T19, T20, T21, T22, T23, T24, T25 and T26 are code-level review fixes (v7/v8/v9/v10/v11/v12/v13/v14); they are in
   the must-pass list above.
 
 ## Checklist
@@ -105,3 +105,4 @@ outreach contact is ever a test recipient.
 |---|------|------|-----------------|--------|
 | T24 | Live-deployment fix (Section 4.12, finding F-18, 2 Dec 2026): the sending helper must be able to register against the deployed Worker — Cloudflare's edge rejects Python urllib's default User-Agent with HTTP 403 error 1010 | Before deployment (code-level) | Every helper request carries the explicit header `User-Agent: diy-email-tracking-pixel/1.0` — never Python-urllib's default — on both GET-style calls (no payload) and POSTs with a payload. A helper register against the live tracker exits 0, records the token locally and writes tracked HTML carrying the pixel URL. Covered by `scripts/smoke-test.sh` check 28 (2 checks: helper register against the tracker + tracked HTML written) and `scripts/helper-error-test.py`, 42 assertions, 3 of them F-18 mock cases (captured Request headers) | ☐ |
 | T25 | Live-deployment fix (Section 4.13, finding F-19, 2 Dec 2026): the sending helper must cope with a connection dropped mid-request — in the v12 live smoke re-run the connection to the deployed Worker was closed without a response three times (check 23 helper supersede, check 24 pending register, check 26 pending register) and the helper crashed with an unhandled `http.client.RemoteDisconnected` traceback, because `api_request` caught only `HTTPError` and `URLError` | Before deployment (code-level) | `api_request` catches `http.client.HTTPException` and `OSError` as well and returns the same unreachable result as for `URLError` — `(None, {"error": "Could not reach tracker at <url>: <reason>"})` — so a mark call preserves the outcome locally with confirmation-pending markers and a register records the message locally as untracked, with a clean error and no traceback. Covered by `scripts/smoke-test.sh` check 29 (2 checks: a helper register against a throwaway local server that closes the connection without responding exits 1 with a clean unreachable message and no traceback, and the message is recorded locally as untracked with no HTML written) and `scripts/helper-error-test.py`, 50 assertions, 8 of them F-19 mock cases (2 unit-level: `api_request` with urlopen mocked to raise `RemoteDisconnected` / `ConnectionResetError`; 6 end-to-end through the mock tracker with the connection dropped: mark-sent preserves the Gmail ID as `sent_pending` with markers, register records untracked) | ☐ |
+| T26 | Live-deployment fix (Section 4.14, finding F-20, 2 Dec 2026): two consecutive live v13 smoke re-runs failed on different checks (104/7 then 106/5) because the reply to a call was lost — the request had landed server-side but the response never arrived, so the local record stayed pending/untracked and the next step failed | Before deployment (code-level) | `api_request` retries the request ONCE after a 1-second pause when the first attempt is unreachable (`URLError`, `http.client.HTTPException` or `OSError`) and returns the same unreachable result if both attempts fail; an HTTP response (4xx/5xx) is never retried. The retry is safe because every mutating endpoint is idempotent under an identical repeat: register with the same idempotency key returns the existing record (200/duplicate), mark-sent with the same Gmail ID returns the idempotent 200, mark-failed from failed returns 200, supersede of an already-superseded record returns the idempotent 200 with the stored timestamp. Covered by `scripts/smoke-test.sh` check 30 (2 checks: a helper register against a throwaway local server that closes the first connection without responding and answers the second with a canned 201 register response exits 0 with tracked HTML written, and the message is recorded locally as registered with the real token, not untracked) and `scripts/helper-error-test.py`, 56 assertions, 6 of them F-20 mock cases (retry after a dropped connection returns the success after exactly 2 urlopen calls; two dropped attempts return `(None, error)` after exactly 2 calls; an HTTP 500 is returned without retry after exactly 1 call) | ☐ |

@@ -30,10 +30,10 @@ email-tracking-pixel/
 │   ├── track_send.py       Muse-side helper: register / build HTML / mark sent|failed / report
 │   ├── node-router-test.mjs  Regression test: rejected handlers return 500 JSON (Finding 6)
 │   ├── node-atomicity-test.mjs  Node tests: atomic mark-sent + concurrent duplicate registration (v9, T21)
-│   ├── helper-error-test.py  Python tests: helper on mocked HTTP 500 / 409 + F-15 refusal (v10, T22) + F-17 idempotent supersede (v11, T23) + F-18 User-Agent (v12, T24)
+│   ├── helper-error-test.py  Python tests: helper on mocked HTTP 500 / 409 + F-15 refusal (v10, T22) + F-17 idempotent supersede (v11, T23) + F-18 User-Agent (v12, T24) + F-19 dropped connection (v13, T25) + F-20 one retry (v14, T26)
 │   └── smoke-test.sh       End-to-end checks against a running Worker (local or deployed)
 ├── sent/                   Local send records (JSON) written by track_send.py
-└── TESTS.md                Section 5 test cases (T1–T25) as a checklist
+└── TESTS.md                Section 5 test cases (T1–T26) as a checklist
 ```
 
 ## Prerequisites
@@ -112,7 +112,7 @@ the daily expiry job locally. The smoke suite's check 20 uses it for
 the 105-token expiry run; without the flag that check is skipped, not
 failed.
 
-The full suite has 114 checks (numbered 0–29) and prints `ALL PASS`
+The full suite has 116 checks (numbered 0–30) and prints `ALL PASS`
 when every check passes; run it twice in a row after any change, as a
 single passing run can hide order-dependent state.
 
@@ -457,7 +457,7 @@ and covered by `scripts/smoke-test.sh` check 26 and `TESTS.md` T22.
    unchanged: 1 on failure, 0 on success. The HTTP 500 / 409 cases
    cannot be produced by the live Worker on demand, so they are
    covered by a mock-tracker test, `scripts/helper-error-test.py`
-   (50 assertions, stdlib only; 27 for F-15/F-16, 12 for F-17, 3 for F-18 and 8 for F-19),
+   (56 assertions, stdlib only; 27 for F-15/F-16, 12 for F-17, 3 for F-18, 8 for F-19 and 6 for F-20),
    run as part of smoke check 26 and again in check 27.
 
 ## v11 review fix — finding F-17 (T23)
@@ -533,6 +533,32 @@ register against a throwaway local server that closes the connection
 without responding) and by 8 new mock assertions in
 `scripts/helper-error-test.py` (TESTS.md T25). The Worker code and the
 D1 schema are unchanged in v13.
+
+## v14 live-deployment fix — finding F-20 (T26)
+
+Two consecutive live v13 smoke re-runs failed on different checks
+(104 pass, 7 fail, then 106 pass, 5 fail) from the same cause: the
+reply to a call was lost — the request had landed server-side but the
+response never arrived, so the local record stayed pending/untracked
+and the next step in the check failed. The helper handled every drop
+correctly (clean error, outcome preserved locally, re-running the
+command confirms it), but a real send stayed unconfirmed until a
+manual re-run. The fix is helper-only: `api_request` now retries the
+request ONCE after a 1-second pause when the first attempt is
+unreachable (`URLError`, `http.client.HTTPException` or `OSError`).
+An HTTP response (4xx/5xx) is never retried, and if both attempts fail
+the caller sees the same unreachable result as before. The retry is
+safe because every mutating endpoint is idempotent under an identical
+repeat: register with the same idempotency key returns the existing
+record, mark-sent with the same Gmail ID returns the idempotent 200,
+mark-failed from failed returns 200, and supersede of an
+already-superseded record returns the idempotent 200 with the stored
+timestamp. It is covered by `scripts/smoke-test.sh` check 30 (a helper
+register against a throwaway local server that closes the first
+connection without responding and answers the second with a canned 201
+register response) and by 6 new mock assertions in
+`scripts/helper-error-test.py` (TESTS.md T26). The Worker code and the
+D1 schema are unchanged in v14.
 
 ## Kill switch
 

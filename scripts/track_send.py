@@ -46,6 +46,7 @@ import http.client
 import json
 import os
 import sys
+import time
 import urllib.request
 import urllib.error
 
@@ -65,37 +66,58 @@ PIXEL_IMG_TEMPLATE = (
 def api_request(base_url, secret, method, path, payload=None):
     url = base_url.rstrip("/") + path
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Authorization", "Bearer " + secret)
-    # F-18 (v12): send an explicit, ordinary User-Agent. Python's
-    # default (Python-urllib/3.x) is rejected by Cloudflare's edge
-    # with HTTP 403 error 1010 on the live workers.dev endpoint, so
-    # the helper could not register against the deployed Worker at all
-    # (local runs never saw this: they hit wrangler dev on localhost).
-    req.add_header("User-Agent", "diy-email-tracking-pixel/1.0")
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
+    # F-20 (v14): retry ONCE after a 1-second pause when the request
+    # never reaches the tracker (transport failure). Two consecutive
+    # live v13 smoke re-runs failed on different checks (104/7 then
+    # 106/5) because the reply to a call was lost — the request had
+    # landed server-side, but the response never arrived, so the local
+    # record stayed pending/untracked and the next step failed. The
+    # retry is safe only because every mutating endpoint is idempotent
+    # under an identical repeat: register with the same idempotency
+    # key returns the existing record (200/duplicate, or 409 if it is
+    # already sent/superseded); mark-sent with the same Gmail ID
+    # returns the idempotent 200; mark-failed from failed returns 200;
+    # supersede of an already-superseded record returns the idempotent
+    # 200 with the stored timestamp. Only a transport failure retries
+    # — an HTTP response (4xx/5xx) is a real answer from the Worker
+    # and is returned at once, exactly as before. If both attempts
+    # fail, the caller sees the same unreachable result as before.
+    last_error = None
+    for attempt in (1, 2):
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", "Bearer " + secret)
+        # F-18 (v12): send an explicit, ordinary User-Agent. Python's
+        # default (Python-urllib/3.x) is rejected by Cloudflare's edge
+        # with HTTP 403 error 1010 on the live workers.dev endpoint, so
+        # the helper could not register against the deployed Worker at all
+        # (local runs never saw this: they hit wrangler dev on localhost).
+        req.add_header("User-Agent", "diy-email-tracking-pixel/1.0")
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
         try:
-            body = json.loads(e.read().decode("utf-8"))
-        except Exception:
-            body = {"error": "HTTP %s" % e.code}
-        return e.code, body
-    except urllib.error.URLError as e:
-        return None, {"error": "Could not reach tracker at %s: %s" % (url, e.reason)}
-    except (http.client.HTTPException, OSError) as e:
-        # F-19 (v13): a connection dropped mid-request (for example
-        # http.client.RemoteDisconnected, seen three times against the
-        # live Worker in the v12 smoke re-run) is not wrapped in
-        # URLError — it propagates raw and crashed the helper with a
-        # traceback. Treat it exactly as an unreachable tracker: the
-        # callers already preserve the outcome locally with pending
-        # markers (mark-sent / mark-failed / supersede) or record the
-        # message locally as untracked (register).
-        return None, {"error": "Could not reach tracker at %s: %s" % (url, e)}
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                body = json.loads(e.read().decode("utf-8"))
+            except Exception:
+                body = {"error": "HTTP %s" % e.code}
+            return e.code, body
+        except urllib.error.URLError as e:
+            last_error = "Could not reach tracker at %s: %s" % (url, e.reason)
+        except (http.client.HTTPException, OSError) as e:
+            # F-19 (v13): a connection dropped mid-request (for example
+            # http.client.RemoteDisconnected, seen three times against the
+            # live Worker in the v12 smoke re-run) is not wrapped in
+            # URLError — it propagates raw and crashed the helper with a
+            # traceback. Treat it exactly as an unreachable tracker: the
+            # callers already preserve the outcome locally with pending
+            # markers (mark-sent / mark-failed / supersede) or record the
+            # message locally as untracked (register).
+            last_error = "Could not reach tracker at %s: %s" % (url, e)
+        if attempt == 1:
+            time.sleep(1)
+    return None, {"error": last_error}
 
 
 def load_records():

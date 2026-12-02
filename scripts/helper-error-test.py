@@ -297,6 +297,105 @@ def run_dropped_connection_api_checks(track_send):
         urllib.request.urlopen = real_urlopen
 
 
+def run_retry_checks(track_send):
+    """F-20 (T26): api_request retries ONCE after a 1-second pause when
+    the request never reaches the tracker (transport failure), and
+    never retries an HTTP response.
+
+    Two consecutive live v13 smoke re-runs failed on different checks
+    (104/7 then 106/5) because the reply to a call was lost — the
+    request had landed server-side but the response never arrived, so
+    the local record stayed pending/untracked and the next step
+    failed. The retry is safe because every mutating endpoint is
+    idempotent under an identical repeat (register returns the
+    existing record, mark-sent with the same Gmail ID returns the
+    idempotent 200, mark-failed from failed returns 200, supersede of
+    an already-superseded record returns the idempotent 200). urlopen
+    is mocked here so the number of attempts can be counted exactly.
+    """
+    import http.client
+    import io
+    import urllib.error
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"token": "retry-token", "state": "registered"}'
+
+    calls = []
+
+    def drop_then_succeed(req, timeout=30):
+        calls.append(req)
+        if len(calls) == 1:
+            raise http.client.RemoteDisconnected(
+                "Remote end closed connection without response")
+        return FakeResponse()
+
+    real_urlopen = urllib.request.urlopen
+    try:
+        urllib.request.urlopen = drop_then_succeed
+        status, resp = track_send.api_request(
+            "http://127.0.0.1:9", "test-secret", "POST", "/api/messages",
+            {"sending_account": "sender@example.com"})
+    finally:
+        urllib.request.urlopen = real_urlopen
+    check("F-20: api_request retries after a dropped connection and returns the success",
+          status == 200 and resp.get("token") == "retry-token",
+          repr((status, resp)))
+    check("F-20: the retry makes exactly 2 urlopen calls (one retry, not a loop)",
+          len(calls) == 2, "calls: %d" % len(calls))
+
+    def always_drop(req, timeout=30):
+        calls.append(req)
+        raise http.client.RemoteDisconnected(
+            "Remote end closed connection without response")
+
+    calls.clear()
+    try:
+        urllib.request.urlopen = always_drop
+        try:
+            status, resp = track_send.api_request(
+                "http://127.0.0.1:9", "test-secret", "GET", "/api/settings")
+        except Exception as e:  # noqa: BLE001 — the failure IS the assertion
+            status, resp = None, {"raised": "%s: %s" % (type(e).__name__, e)}
+    finally:
+        urllib.request.urlopen = real_urlopen
+    check("F-20: api_request returns (None, error) when both attempts drop",
+          status is None and isinstance(resp, dict)
+          and "Could not reach tracker" in resp.get("error", ""),
+          repr(resp))
+    check("F-20: two dropped attempts make exactly 2 urlopen calls",
+          len(calls) == 2, "calls: %d" % len(calls))
+
+    http_calls = []
+
+    def http_500(req, timeout=30):
+        http_calls.append(req)
+        raise urllib.error.HTTPError(
+            "http://127.0.0.1:9/api/messages", 500, "Internal Server Error",
+            {}, io.BytesIO(b'{"error": "boom"}'))
+
+    try:
+        urllib.request.urlopen = http_500
+        status, resp = track_send.api_request(
+            "http://127.0.0.1:9", "test-secret", "POST", "/api/messages",
+            {"sending_account": "sender@example.com"})
+    finally:
+        urllib.request.urlopen = real_urlopen
+    check("F-20: api_request returns the HTTP 500 without retrying",
+          status == 500 and resp.get("error") == "boom",
+          repr((status, resp)))
+    check("F-20: an HTTP 500 makes exactly 1 urlopen call (no retry on HTTP responses)",
+          len(http_calls) == 1, "calls: %d" % len(http_calls))
+
+
 def main():
     server = ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
     port = server.server_address[1]
@@ -684,6 +783,9 @@ def run_scenarios(base_url):
     # mark call preserves the outcome locally and a register records
     # the message locally as untracked.
     run_dropped_connection_api_checks(load_helper())
+
+    # --- F-20: one retry after a lost response (live-deployment fix) --
+    run_retry_checks(load_helper())
     MOCK["drop_connection"] = True
     try:
         f19_sent = os.path.join(tmp, "records-f19-sent.json")
